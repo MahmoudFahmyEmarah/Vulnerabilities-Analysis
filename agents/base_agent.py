@@ -1,8 +1,7 @@
-"""Model gateway and the base class every agent inherits.
+"""Model settings and the base class every agent inherits.
 
-The gateway is LangChain's ChatOpenAI pointed at a self-hosted, OpenAI-compatible
-endpoint. Only the endpoint is required (LLM_BASE_URL in .env); the model name is
-discovered from the endpoint when it is not set.
+Requests go through agents/gateway.py: the endpoints admins list on the Settings page, in order,
+then LLM_BASE_URL if it is set (its model name is discovered from the endpoint when not given).
 
 Every agent follows the same loop: render prompt -> call model -> parse JSON ->
 validate against its schema -> retry once with the error if validation fails.
@@ -67,23 +66,27 @@ def llm_settings() -> LLMSettings:
 
 
 def is_configured() -> bool:
-    return bool(llm_settings().base_url)
+    from agents import gateway
+
+    return bool(gateway.active_endpoints())
 
 
 _model_cache: dict[str, list[str]] = {}
 
 
 def list_models(config: LLMSettings | None = None, refresh: bool = False) -> list[str]:
-    """Ask the endpoint which models it serves (GET /models)."""
+    """Ask the LLM_BASE_URL endpoint which models it serves (GET /models)."""
+    import httpx
+
     config = config or llm_settings()
     if not config.base_url:
-        raise AgentError("No endpoint is configured. Set LLM_BASE_URL in .env or on the Settings page.")
+        raise AgentError("No endpoint is configured. Set LLM_BASE_URL or add an endpoint on the Settings page.")
     if refresh or config.base_url not in _model_cache:
-        from openai import OpenAI
-
+        headers = {"Authorization": f"Bearer {config.api_key}"} if config.api_key not in ("", "not-needed") else {}
         try:
-            client = OpenAI(base_url=config.base_url, api_key=config.api_key, timeout=15, max_retries=0)
-            _model_cache[config.base_url] = [model.id for model in client.models.list()]
+            response = httpx.get(config.base_url.rstrip("/") + "/models", headers=headers, timeout=15)
+            response.raise_for_status()
+            _model_cache[config.base_url] = [model["id"] for model in response.json().get("data", [])]
         except Exception as error:  # noqa: BLE001
             raise AgentError(f"Could not reach {config.base_url}: {error}") from error
     return _model_cache[config.base_url]
@@ -132,14 +135,6 @@ def few_shot(name: str) -> str:
     return json.dumps(examples[name], indent=2, ensure_ascii=False)
 
 
-def _text_of(message: Any) -> str:
-    content = message.content
-    if isinstance(content, str):
-        return content
-    parts = [block.get("text", "") if isinstance(block, dict) else str(block) for block in content]
-    return "".join(parts)
-
-
 class BaseAgent:
     """Subclasses set ``name``, ``system_prompt``, ``template`` and ``schema``."""
 
@@ -151,94 +146,67 @@ class BaseAgent:
     def __init__(self, config: LLMSettings | None = None):
         self.config = config or llm_settings()
 
-    def _chat(self, model: str, json_mode: bool, max_tokens: int | None = None, extras: bool = True):
-        """``extras`` = also send optional parameters (reasoning_effort) that some servers reject."""
-        from langchain_openai import ChatOpenAI
+    def _endpoints(self) -> list[Any]:
+        """The active endpoints; LLM_BASE_URL without a model name gets the one its server reports."""
+        from agents import gateway
 
-        options: dict[str, Any] = {}
-        if json_mode:
-            options["model_kwargs"] = {"response_format": {"type": "json_object"}}
-        if extras and self.config.reasoning_effort:
-            options["reasoning_effort"] = self.config.reasoning_effort
-        return ChatOpenAI(
-            base_url=self.config.base_url, api_key=self.config.api_key, model=model,
-            temperature=self.config.temperature, max_tokens=max_tokens or self.config.max_tokens,
-            timeout=self.config.timeout, max_retries=0, **options,
-        )
+        endpoints = gateway.active_endpoints()
+        for endpoint in endpoints:
+            if endpoint.source == gateway.ENV_SOURCE and not endpoint.model:
+                try:
+                    endpoint.model = resolve_model(self.config)
+                except AgentError:
+                    pass   # the request is sent without a model name; the server may pick its default
+        return endpoints
 
-    def _invoke(self, model: str, messages: list[Any]) -> Any:
-        """One model call. A refused connection or a 429/5xx answer is retried once; a timeout is not,
-        so an endpoint that hangs costs the user one timeout, not several. An answer cut off by the
-        token budget (reasoning models think before they answer) is retried once with twice the budget."""
-        from openai import APIConnectionError, APITimeoutError, LengthFinishReasonError
+    def _complete(self, messages: list[dict[str, str]], endpoints: list[Any]) -> Any:
+        from agents import gateway
 
-        json_mode, extras, retried = self.config.json_mode, True, False
-        budget = self.config.max_tokens
-        while True:
-            try:
-                reply = self._chat(model, json_mode, budget, extras).invoke(messages)
-            except APITimeoutError:
-                raise
-            except LengthFinishReasonError:
-                reply = None
-            except Exception as error:  # noqa: BLE001
-                status = getattr(error, "status_code", None)
-                if status in (400, 422) and (json_mode or (extras and self.config.reasoning_effort)):
-                    json_mode = extras = False   # some servers reject response_format or reasoning_effort
-                    continue
-                if not retried and (isinstance(error, APIConnectionError) or status in (429, 500, 502, 503, 504)):
-                    retried = True
-                    continue
-                raise
-            metadata = getattr(reply, "response_metadata", None) or {}
-            if reply is not None and metadata.get("finish_reason") != "length":
-                return reply
-            if budget >= 2 * self.config.max_tokens:
-                raise AgentError(
-                    f"The model's answer was cut off at {budget:,} tokens before it was complete. Raise "
-                    "llm.max_tokens in config.yaml, or set llm.reasoning_effort: low so a reasoning model "
-                    "such as gpt-oss spends fewer tokens thinking.")
-            budget *= 2
+        return gateway.complete(messages, max_tokens=self.config.max_tokens, temperature=self.config.temperature,
+                                json_mode=self.config.json_mode, reasoning_effort=self.config.reasoning_effort,
+                                timeout=self.config.timeout, endpoints=endpoints)
 
     def run(self, template: str | None = None, **variables: Any) -> tuple[BaseModel, dict[str, Any]]:
         """Call the model and return (validated answer, call details)."""
-        from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
+        from agents import gateway
 
-        if not self.config.base_url:
-            raise AgentError("No endpoint is configured. Set LLM_BASE_URL in .env or on the Settings page.")
-        model = resolve_model(self.config)
+        endpoints = self._endpoints()
+        if not endpoints:
+            raise AgentError("No model endpoint is configured. An admin can add one on the Settings page.")
         system = read_prompt(f"system/{self.system_prompt}")
         user = render(read_prompt(f"templates/{template or self.template}"), **variables)
-        messages: list[Any] = [SystemMessage(system), HumanMessage(user)]
+        messages = [{"role": "system", "content": system}, {"role": "user", "content": user}]
 
         started = time.perf_counter()
-        trace: dict[str, Any] = {"agent": self.name, "model": model, "prompt_chars": len(system) + len(user),
+        trace: dict[str, Any] = {"agent": self.name, "model": endpoints[0].label, "prompt_chars": len(system) + len(user),
                                  "attempts": 0, "ok": False}
         problem = ""
         try:
             for _ in range(self.config.max_retries + 1):
                 trace["attempts"] += 1
-                reply = self._invoke(model, messages)
-                answer = _text_of(reply)
-                usage = getattr(reply, "usage_metadata", None) or {}
-                trace["input_tokens"] = trace.get("input_tokens", 0) + int(usage.get("input_tokens", 0) or 0)
-                trace["output_tokens"] = trace.get("output_tokens", 0) + int(usage.get("output_tokens", 0) or 0)
-                trace["answer_chars"] = len(answer)
+                reply = self._complete(messages, endpoints)
+                trace["model"] = reply.endpoint
+                trace["input_tokens"] = trace.get("input_tokens", 0) + reply.input_tokens
+                trace["output_tokens"] = trace.get("output_tokens", 0) + reply.output_tokens
+                trace["answer_chars"] = len(reply.text)
                 try:
-                    parsed = self.schema.model_validate(extract_json(answer))
+                    parsed = self.schema.model_validate(extract_json(reply.text))
                     trace["ok"] = True
-                    return parsed, {"model": model, "attempts": trace["attempts"],
+                    return parsed, {"model": reply.endpoint, "attempts": trace["attempts"],
                                     "seconds": round(time.perf_counter() - started, 1)}
                 except (ValueError, ValidationError) as error:
                     problem = str(error)[:600]
-                    messages += [AIMessage(answer), HumanMessage(
+                    messages += [{"role": "assistant", "content": reply.text}, {"role": "user", "content": (
                         "That answer could not be used: " + problem +
-                        "\nReply again with ONLY one valid JSON object in the required shape.")]
+                        "\nReply again with ONLY one valid JSON object in the required shape.")}]
             raise AgentError(f"The model did not return valid JSON after {trace['attempts']} attempts: {problem}")
         except AgentError as error:
             trace["error"] = str(error)[:300]
             raise
-        except Exception as error:  # noqa: BLE001 - network, auth, timeout ...
+        except gateway.GatewayError as error:
+            trace["error"] = str(error)[:300]
+            raise AgentError(f"Model call failed: {error}") from error
+        except Exception as error:  # noqa: BLE001 - anything unexpected is reported, not raised to the page
             trace["error"] = f"{type(error).__name__}: {error}"[:300]
             raise AgentError(f"Model call failed ({type(error).__name__}): {error}") from error
         finally:

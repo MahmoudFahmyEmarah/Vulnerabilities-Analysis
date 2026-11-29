@@ -19,9 +19,10 @@ app:
   cache_dir: .cache
 
 llm:
-  # The endpoint comes from LLM_BASE_URL in .env. Any OpenAI-compatible server works
-  # (vLLM, Ollama, TGI, LiteLLM ...).
-  # Leave model blank to use what the endpoint serves; LLM_MODEL in .env overrides it.
+  # Admins list the model endpoints on the Settings page (OpenAI-compatible or Command A style), in the
+  # order they are tried; they are saved in endpoints_file, which is git-ignored. LLM_BASE_URL in .env
+  # or the environment, when set, is tried after them; for it, a blank model means "ask the endpoint".
+  endpoints_file: reference/llm_endpoints.json
   model: ""
   preferred_models: [gpt-oss-120b, gpt-oss, qwen]   # picked first when the endpoint serves several
   temperature: 0.2

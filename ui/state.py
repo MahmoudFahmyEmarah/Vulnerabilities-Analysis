@@ -85,6 +85,11 @@ def _enrich(signatures: tuple, overrides_sig: tuple, server_sig: tuple, config_s
         except Exception as error:  # noqa: BLE001 - show the problem instead of a stack trace
             errors[kind], frames[kind] = f"Could not read {files[kind].name}: {error}", pd.DataFrame()
 
+    inventory_file = settings.inventory_file()
+    if inventory_file is not None and not inventory_file.exists():
+        errors["inventory"] = (f"The AI Platforms Inventory is missing ({inventory_file.name} in "
+                               f"{inventory_file.parent.name}/), so AI platform names and the All AI platforms group "
+                               "are not shown. An admin can upload it on the Settings page (Reference files).")
     try:
         inventory = inv.load_inventory(settings.inventory_file(), config["app"].get("ai_inventory_names"))
     except Exception as error:  # noqa: BLE001 - a broken inventory file must not take the reports down

@@ -7,7 +7,7 @@ import pandas as pd
 import pytest
 
 import settings
-from agents import base_agent
+from agents import base_agent, gateway
 from agents.classifier import TopicClassifierAgent
 from evals import mock_llm
 from guardrails import input_checks, output_checks
@@ -27,8 +27,9 @@ def endpoint():
 
 
 @pytest.fixture(autouse=True)
-def use_mock(monkeypatch):
+def use_mock(monkeypatch, tmp_path):
     monkeypatch.setattr(base_agent, "dotenv_values", lambda *a, **k: {})   # ignore the real .env
+    monkeypatch.setattr(gateway, "endpoints_file", lambda: tmp_path / "no_endpoints.json")   # and saved endpoints
     monkeypatch.setenv("LLM_BASE_URL", f"http://127.0.0.1:{PORT}/v1")
     monkeypatch.setenv("LLM_MODEL", "")
     monkeypatch.delenv("MOCK_LLM_BREAK_POLICY", raising=False)
@@ -232,51 +233,60 @@ def test_guardrail_keeps_production_after_development_and_its_soak(calendar):
 
 
 def test_a_hung_endpoint_is_not_retried(monkeypatch):
-    import httpx
-    from openai import APITimeoutError
     from agents.remediation import RemediationAgent
 
     calls = []
 
-    class Hung:
-        def invoke(self, messages):
-            calls.append(1)
-            raise APITimeoutError(request=httpx.Request("POST", "http://model/v1/chat/completions"))
+    def hung(endpoint, messages, **kwargs):
+        calls.append(endpoint.name)
+        raise gateway.EndpointError("no answer within 180 s", "timeout")
 
-    agent = RemediationAgent()
-    monkeypatch.setattr(agent, "_chat", lambda model, json_mode, *args: Hung())
-    with pytest.raises(base_agent.AgentError):
-        agent.run(template="remediation_vulnerability.md", scan_data="x", example="{}")
-    assert len(calls) == 1
+    monkeypatch.setattr(gateway, "post", hung)
+    with pytest.raises(base_agent.AgentError, match="no answer"):
+        RemediationAgent().run(template="remediation_vulnerability.md", scan_data="x", example="{}")
+    assert calls == ["LLM_BASE_URL"]
 
 
 def test_a_cut_off_answer_is_retried_once_with_twice_the_budget(monkeypatch):
     import json
-    from types import SimpleNamespace
-    from langchain_core.messages import AIMessage
-    from openai import LengthFinishReasonError
     from agents.remediation import RemediationAgent
 
     for enough, expected in ((6000, [3000, 6000]), (10**9, [3000, 6000])):
         budgets = []
 
-        class Model:   # gpt-oss style: the answer only fits when the budget is large enough
-            def __init__(self, budget):
-                self.budget = budget
-
-            def invoke(self, messages):
-                budgets.append(self.budget)
-                if self.budget < enough:
-                    raise LengthFinishReasonError(completion=SimpleNamespace(usage=None))
-                return AIMessage(json.dumps(mock_llm._remediation()))
+        def model(endpoint, messages, max_tokens, **kwargs):   # gpt-oss: the answer fits only in a big budget
+            budgets.append(max_tokens)
+            if max_tokens < enough:
+                return gateway.Reply("", "length", 10, max_tokens, endpoint.label)
+            return gateway.Reply(json.dumps(mock_llm._remediation()), "stop", 10, 100, endpoint.label)
 
         agent = RemediationAgent()
         monkeypatch.setattr(agent, "config", agent.config.__class__(**{**agent.config.__dict__, "max_tokens": 3000}))
-        monkeypatch.setattr(agent, "_chat", lambda model, json_mode, budget, extras: Model(budget))
+        monkeypatch.setattr(gateway, "post", model)
         if enough == 6000:
             answer, _ = agent.run(template="remediation_vulnerability.md", scan_data="x", example="{}")
             assert answer.steps
         else:
-            with pytest.raises(base_agent.AgentError, match="max_tokens"):
+            with pytest.raises(base_agent.AgentError, match="max tokens"):
                 agent.run(template="remediation_vulnerability.md", scan_data="x", example="{}")
         assert budgets == expected
+
+
+def test_saved_endpoints_fail_over_and_speak_both_styles(tmp_path, monkeypatch):
+    from agents.remediation import RemediationAgent
+
+    base = f"http://127.0.0.1:{PORT}"
+    gateway.save_endpoints([
+        gateway.Endpoint(name="Down", url=f"{base}/broken/v1"),                      # HTML 503 from the ingress
+        gateway.Endpoint(name="Off", url=f"{base}/v1", enabled=False),               # switched off: never called
+        gateway.Endpoint(name="Command A", url=f"{base}/command/chat", style=gateway.COMMAND),
+    ])
+    monkeypatch.setenv("LLM_BASE_URL", "")
+    seen = len(mock_llm.requests_seen)
+    answer, details = RemediationAgent().run(template="remediation_vulnerability.md", scan_data="x", example="{}")
+    assert answer.steps and details["model"] == "Command A"
+    paths = [r["path"] for r in mock_llm.requests_seen[seen:]]
+    assert paths == ["/broken/v1/chat/completions"] * 2 + ["/command/chat"]   # one retry on the 503, then failover
+    assert "model" not in mock_llm.requests_seen[seen]["keys"]                 # no model name unless one is set
+    health = {h.endpoint: h for h in gateway.probe_all(gateway.saved_endpoints())}
+    assert health["Command A"].ok and health["Off"].ok and not health["Down"].ok and "503" in health["Down"].error

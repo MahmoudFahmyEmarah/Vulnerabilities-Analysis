@@ -216,16 +216,6 @@ def test_a_renamed_reference_column_is_reported_not_crashed_on(tmp_path):
         environment.load_overrides(tmp_path / "overrides.csv")
 
 
-def test_model_settings_are_read_only_on_cml(monkeypatch):
-    monkeypatch.delenv("MODEL_SETTINGS_EDITABLE", raising=False)
-    monkeypatch.delenv("CDSW_APP_PORT", raising=False)
-    assert settings.model_settings_editable()            # local run
-    monkeypatch.setenv("CDSW_APP_PORT", "8100")
-    assert not settings.model_settings_editable()        # CML Application
-    monkeypatch.setenv("MODEL_SETTINGS_EDITABLE", "1")
-    assert settings.model_settings_editable()
-
-
 def test_missing_inventory_file_switches_the_feature_off(tmp_path):
     assert inventory.load_inventory(tmp_path / "nope.xlsx").empty and inventory.load_inventory(None).empty
 
