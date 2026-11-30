@@ -235,6 +235,24 @@ are logged to `observability/logs/auth.jsonl` without passwords. A sign-in lasts
 closed or reloaded. `python -m tools.auth` (add, list, password, role, remove) manages accounts from a terminal;
 `auth` in `config.yaml` holds the settings, and `enabled: false` switches sign-in off. Details: DEPLOYMENT.md.
 
+### Application groups: limiting a user to their applications
+
+On the **Users** page an admin can limit a platform owner to some applications:
+
+- **When adding an account**, pick existing groups, or pick one or more applications and give them a group name
+  (with a single application the name can be left empty and the group takes the application's name).
+- **For an existing account**, change *Application groups this user sees* and save.
+- **Application groups** at the bottom of the page lists the groups, who has them, and lets you create, change or
+  remove one. A group that a user still has cannot be removed.
+
+A limited user sees only the applications of their groups, on every page: Overview, Vulnerabilities, MBSS,
+CS Controls, Trends, Fix Schedule, Run on servers, Email report and the Excel export. The limit is applied where
+the reports are loaded, not only in the tables, and it takes effect on the user's next click. The sidebar says
+what the account is limited to. A user with no group sees every application, and admins always see everything.
+
+Groups are also a filter: every group a user may see appears in the sidebar's *Applications* filter as
+*Group: name*. Groups are stored in `memory/store/app_groups.json` (git-ignored, `auth.groups_file`).
+
 ## Project layout
 
 ```

@@ -51,4 +51,9 @@ with st.sidebar:
         st.caption("Model endpoint: not configured" + (" (Settings)." if user["role"] == auth.ADMIN else "."))
 account.sidebar()
 
+access = account.access()
+if access is not None and data.devices.empty:
+    st.warning("Your account is limited to " + ", ".join(access["groups"]) + ", and none of those applications "
+               "is in the loaded reports. Ask an admin to check your access on the Users page.")
+
 page.run()

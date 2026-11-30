@@ -59,6 +59,7 @@ auth:
   # Create the first admin in a terminal:  python -m tools.auth add <name> --role admin
   enabled: true
   users_file: memory/store/users.json
+  groups_file: memory/store/app_groups.json   # named application groups (Users page); also git-ignored
   session_hours: 12          # signed-in sessions end after this (closing or reloading the page also signs out)
   min_password_length: 12
   max_failures: 5            # wrong passwords in a row before the account is locked for lockout_minutes

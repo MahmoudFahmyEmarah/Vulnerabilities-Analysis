@@ -133,19 +133,46 @@ def _admins(users: dict[str, dict[str, Any]]) -> list[str]:
     return [name for name, user in users.items() if user.get("role") == ADMIN]
 
 
-def add_user(name: str, role: str, password: str, by: str = "") -> None:
+def check_new_user(name: str, role: str, password: str) -> str:
+    """Everything add_user checks, without adding: lets a caller validate before it creates other things."""
     name = _check_name(name)
     if role not in ROLES:
         raise AuthError(f"Role must be one of: {', '.join(ROLES)}.")
     check_new_password(password, name)
+    if name in load_users():
+        raise AuthError(f"'{name}' already exists.")
+    return name
+
+
+def add_user(name: str, role: str, password: str, by: str = "", groups: list[str] | None = None) -> None:
+    """Add an account. ``groups`` are application-group names (tools/groups.py) the user is limited to;
+    none means every application. Admins always see everything, whatever groups they hold."""
+    name = _check_name(name)
+    if role not in ROLES:
+        raise AuthError(f"Role must be one of: {', '.join(ROLES)}.")
+    check_new_password(password, name)
+    groups = list(dict.fromkeys(groups or []))
     with _LOCK:
         users = load_users()
         if name in users:
             raise AuthError(f"'{name}' already exists.")
         users[name] = {"role": role, "password": hash_password(password), "created": _now(), "created_by": by,
-                       "last_login": ""}
+                       "last_login": "", "groups": groups}
         _save(users)
-    audit("user added", name, by, role=role)
+    audit("user added", name, by, role=role, groups=groups)
+
+
+def set_groups(name: str, groups: list[str], by: str = "") -> None:
+    """Change which application groups an account is limited to (an empty list = every application)."""
+    name = normalise(name)
+    groups = list(dict.fromkeys(groups or []))
+    with _LOCK:
+        users = load_users()
+        if name not in users:
+            raise AuthError(f"'{name}' does not exist.")
+        users[name]["groups"] = groups
+        _save(users)
+    audit("access changed", name, by, groups=groups)
 
 
 def remove_user(name: str, by: str = "") -> None:

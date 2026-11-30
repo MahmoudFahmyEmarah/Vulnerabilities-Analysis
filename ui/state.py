@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import hashlib
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -11,7 +11,8 @@ import streamlit as st
 
 import settings
 from memory.knowledge_base import KnowledgeBase
-from tools import classifier, data_loader as dl, environment as env, history, inventory as inv
+from tools import classifier, data_loader as dl, environment as env, groups, history, inventory as inv
+from ui import account
 
 
 @dataclass
@@ -166,7 +167,23 @@ def load() -> Data:
         arguments = (tuple(chosen), _file_sig(settings.overrides_file()), _file_sig(settings.server_list_file()),
                      _file_sig(settings.CONFIG_FILE) + _file_sig(settings.POLICIES_FILE), _labels_sig(),
                      _file_sig(settings.inventory_file()) if settings.inventory_file() else ())
-        return _enrich(*arguments)
+        data = _enrich(*arguments)
+    access = account.access()
+    if access is None:
+        return data
+    return _limited(arguments, tuple(sorted(access["applications"])))
+
+
+@st.cache_resource(show_spinner=False, max_entries=12)
+def _limited(arguments: tuple, allowed: tuple[str, ...]) -> Data:
+    """The data a user limited to ``allowed`` applications may see. Every page starts from this, so
+    nothing outside the user's groups is loaded into a page at all (not only filtered out of a table)."""
+    data = _enrich(*arguments)
+    vulns, mbss, cs, devices = (groups.limit(frame, allowed) for frame in (data.vulns, data.mbss, data.cs, data.devices))
+    servers = set(devices["Device Name"]) if not devices.empty else set()
+    inventory = data.inventory[data.inventory["IP"].isin(servers)] if not data.inventory.empty else data.inventory
+    return replace(data, vulns=vulns, mbss=mbss, cs=cs, devices=devices, team_ips=frozenset(data.team_ips & servers),
+                   inventory=inventory, inventory_ips=frozenset(data.inventory_ips & servers))
 
 
 # ---------------------------------------------------------------------- weeks ----
@@ -326,6 +343,7 @@ def trend(week_list: list[Week], data: Data, by: str | tuple[str, ...] = ()) -> 
 ALL = "All"
 # An entry of the Applications filter that stands for every AI platform in the inventory.
 AI_GROUP = "All AI platforms"
+GROUP_PREFIX = "Group: "   # entries of the Applications filter that stand for a named application group
 def set_pages(pages: dict[str, Any]) -> None:
     """The st.Page objects this user may open, by name; set by app.py on every run (for st.switch_page)."""
     st.session_state["_pages"] = pages
@@ -362,14 +380,27 @@ def sidebar_filters(data: Data) -> None:
         scoped = _scope(data.devices, applications=False)
         options = sorted(scoped["Applications"].dropna().unique(), key=str.casefold)
         ai_platforms = [app for app in options if app in data.ai_platforms]
-        if ai_platforms:
-            options.insert(0, AI_GROUP)
+        # Named groups this user may pick: all of them, or only their own when their account is limited.
+        access = account.access()
+        known = groups.load_groups()
+        mine = known if access is None else {name: known[name] for name in access["groups"] if name in known}
+        shown = {GROUP_PREFIX + name: set(apps) for name, apps in sorted(mine.items(), key=lambda item: item[0].casefold())
+                 if set(apps) & set(options)}
+        st.session_state["_app_groups"] = shown
+        options = ([AI_GROUP] if ai_platforms else []) + list(shown) + options
         # Drop selections that left the scope (for example after switching platform).
         st.session_state["f_apps"] = [app for app in st.session_state.get("f_apps", []) if app in options]
+        notes = []
+        if ai_platforms:
+            notes.append(f"*{AI_GROUP}* picks every platform in the AI Platforms Inventory: {', '.join(ai_platforms)}.")
+        if shown:
+            notes.append("*Group: …* picks every application of a named group (set up on the Users page).")
         st.multiselect("Applications", options, key="f_apps", placeholder="All applications",
-                       help=(f"*{AI_GROUP}* picks every platform in the AI Platforms Inventory: "
-                             f"{', '.join(ai_platforms)}." if ai_platforms else None))
+                       help="  \n".join(notes) or None)
         st.caption(f"{scoped['Device Name'].nunique():,} servers in scope before the application filter.")
+        if access is not None:
+            st.caption(f"Your account is limited to: **{', '.join(access['groups'])}** "
+                       f"({len(access['applications'])} application(s)).")
 
 
 def _scope(frame: pd.DataFrame, applications: bool = True) -> pd.DataFrame:
@@ -377,6 +408,11 @@ def _scope(frame: pd.DataFrame, applications: bool = True) -> pd.DataFrame:
         return frame
     state = st.session_state
     mask = pd.Series(True, index=frame.index)
+    access = account.access()
+    if access is not None and "Applications" in frame:
+        # The user's own limit. load() already cuts the data; this also covers frames built from other
+        # weeks' files (Trends, week-over-week changes), which never pass through load().
+        mask &= frame["Applications"].isin(access["applications"])
     if state.get("f_platform", ALL) != ALL:
         mask &= frame["Platform"] == state["f_platform"]
     if state.get("f_env") in (env.PROD, env.DEV):
@@ -395,6 +431,9 @@ def _picked_apps() -> set[str]:
     picked = set(st.session_state.get("f_apps", []))
     if AI_GROUP in picked:
         picked = (picked - {AI_GROUP}) | set(st.session_state.get("_ai_platforms", ()))
+    for label, applications in st.session_state.get("_app_groups", {}).items():
+        if label in picked:
+            picked = (picked - {label}) | set(applications)
     return picked
 
 
@@ -419,8 +458,9 @@ def scope_label() -> str:
     if state.get("f_inventory"):
         parts.append("AI inventory servers")
     if state.get("f_apps"):
-        others = [app for app in state["f_apps"] if app != AI_GROUP]
-        picked = ["AI platforms"] if AI_GROUP in state["f_apps"] else []
+        named = [app.removeprefix(GROUP_PREFIX) for app in state["f_apps"] if app.startswith(GROUP_PREFIX)]
+        others = [app for app in state["f_apps"] if app != AI_GROUP and not app.startswith(GROUP_PREFIX)]
+        picked = (["AI platforms"] if AI_GROUP in state["f_apps"] else []) + named
         if others:
             picked.append(others[0] if len(others) == 1 else f"{len(others)} applications")
         parts.append(" + ".join(picked))
