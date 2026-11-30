@@ -19,9 +19,10 @@ app:
   cache_dir: .cache
 
 llm:
-  # The endpoint comes from LLM_BASE_URL in .env. Any OpenAI-compatible server works
-  # (vLLM, Ollama, TGI, LiteLLM ...).
-  # Leave model blank to use what the endpoint serves; LLM_MODEL in .env overrides it.
+  # Admins list the model endpoints on the Settings page (OpenAI-compatible or Command A style), in the
+  # order they are tried; they are saved in endpoints_file, which is git-ignored. LLM_BASE_URL in .env
+  # or the environment, when set, is tried after them; for it, a blank model means "ask the endpoint".
+  endpoints_file: reference/llm_endpoints.json
   model: ""
   preferred_models: [gpt-oss-120b, gpt-oss, qwen]   # picked first when the endpoint serves several
   temperature: 0.2
@@ -42,12 +43,23 @@ sla_days:
   Minimal: 60
 sla_due_soon_days: 3
 
+# Who fixes a finding: the OS team or the application team (tools/classifier.py explains the rules).
+classification:
+  # Your own title rules, tried before the built-in ones. Use them for recurring titles whose owner is a
+  # team decision, for example monthly Microsoft Office updates. "pattern" is a case-insensitive regular
+  # expression matched against the finding title; "owner" is OS or Application.
+  custom_rules: []
+  # custom_rules:
+  #   - {name: Office is patched with Windows Update, owner: OS, pattern: "^microsoft (office|outlook) "}
+  #   - {name: SQL Server belongs to the DBAs, owner: Application, pattern: "microsoft sql server"}
+
 auth:
   # Sign-in with two roles: admin (every page, plus Settings and Users) and platform owner (every page
   # except those two). Accounts live in users_file, which is git-ignored; passwords only as salted hashes.
   # Create the first admin in a terminal:  python -m tools.auth add <name> --role admin
   enabled: true
   users_file: memory/store/users.json
+  groups_file: memory/store/app_groups.json   # named application groups (Users page); also git-ignored
   session_hours: 12          # signed-in sessions end after this (closing or reloading the page also signs out)
   min_password_length: 12
   max_failures: 5            # wrong passwords in a row before the account is locked for lockout_minutes

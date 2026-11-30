@@ -2,6 +2,12 @@
 
 Prompts are code. Record every change here with the date and the reason, so a bad change can be rolled back.
 
+## 2026-11-30 — v1.3
+- `system/classifier.md`: the model is told to decide by how a finding is fixed (OS update channel or settings
+  versus upgrading a product), and each title may now carry an `[evidence: ...]` note from the scan result
+  (OS package table, Windows update, file under an application folder). It is only asked about titles the
+  rules are unsure of.
+
 ## 2026-11-24 — v1.2
 - `system/scheduler.md`, `templates/schedule.md`: the number of waves per environment now comes from the policy
   summary (the user picks it on the Fix Schedule page: one per environment by default, 4 at most in total). A wave

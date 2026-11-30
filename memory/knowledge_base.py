@@ -111,12 +111,21 @@ class KnowledgeBase:
         with self._connect() as db:
             return {row["title"]: row["topic"] for row in db.execute("SELECT title, topic FROM topic_labels")}
 
+    def topic_label_sources(self) -> dict[str, str]:
+        """Who set each label: "manual" for a person, "model:<name>" for the model."""
+        with self._connect() as db:
+            return {row["title"]: row["source"] for row in db.execute("SELECT title, source FROM topic_labels")}
+
     def save_topic_labels(self, labels: dict[str, str], source: str) -> None:
         with self._connect() as db:
             db.executemany(
                 "INSERT OR REPLACE INTO topic_labels (title, topic, source, created_at) VALUES (?, ?, ?, ?)",
                 [(title, topic, source, _now()) for title, topic in labels.items()],
             )
+
+    def delete_topic_labels(self, titles: list[str]) -> None:
+        with self._connect() as db:
+            db.executemany("DELETE FROM topic_labels WHERE title = ?", [(title,) for title in titles])
 
     # ---- migration from the old per-application CSV files -------------------------
     def import_legacy_csv(self, csv_path: Path) -> int:

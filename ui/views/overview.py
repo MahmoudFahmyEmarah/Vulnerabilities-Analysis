@@ -10,7 +10,7 @@ import streamlit as st
 import settings
 from tools import data_loader as dl, environment as env, history
 from ui import charts, components, state, theme
-from workflows import export
+from workflows import export, insights
 
 
 def _by_application(vulns: pd.DataFrame, mbss: pd.DataFrame, cs: pd.DataFrame, devices: pd.DataFrame) -> pd.DataFrame:
@@ -113,8 +113,8 @@ def _donuts(vulns: pd.DataFrame, devices: pd.DataFrame) -> None:
          charts.ENV_ORDER, charts.ENV_COLORS, "servers", "Servers")
 
 
-def _more_bars(vulns: pd.DataFrame, mbss: pd.DataFrame, cs: pd.DataFrame) -> None:
-    """Where the open work sits: applications, environments, MBSS criticality and CS controls."""
+def _more_bars(vulns: pd.DataFrame) -> None:
+    """Where the open vulnerabilities sit: applications, environments and operating systems."""
     left, right = st.columns([1.5, 1])
     with left, st.container(border=True):
         theme.title("Applications with most open vulnerabilities", "Top 10, by severity")
@@ -136,76 +136,110 @@ def _more_bars(vulns: pd.DataFrame, mbss: pd.DataFrame, cs: pd.DataFrame) -> Non
                 charts.show(charts.stacked_bars(counts, "Environment", "Findings", "SLA Status", charts.ENV_ORDER,
                                                 charts.SLA_ORDER, charts.SLA_COLORS, "Open findings", headroom=0.3))
         with st.container(border=True):
-            theme.title("MBSS failed checks by criticality")
-            if mbss.empty:
-                st.caption("No MBSS data in scope.")
+            theme.title("Open vulnerabilities by operating system", "Top 6")
+            if vulns.empty or "OS Family" not in vulns:
+                st.caption("No vulnerability data in scope.")
             else:
-                counts = mbss["Criticality"].value_counts().rename_axis("Criticality").reset_index(name="Failed checks")
-                charts.show(charts.ordinal_bars(counts, "Criticality", "Failed checks", charts.SEVERITY_ORDER,
-                                                charts.SEVERITY_COLORS, "Failed checks", headroom=0.3))
-
-    left, right = st.columns(2)
-    with left, st.container(border=True):
-        theme.title("Open vulnerabilities by operating system", "Top 8")
-        if vulns.empty or "OS Family" not in vulns:
-            st.caption("No vulnerability data in scope.")
-        else:
-            top = vulns["OS Family"].value_counts().nlargest(8).rename_axis("Operating system").reset_index(name="Findings")
-            charts.show(charts.ranked_bars(top, "Operating system", "Findings", "Open findings"))
-    with right, st.container(border=True):
-        theme.title("CS control gaps", "Servers missing each control, fully or in part")
-        long = dl.cs_long(cs) if not cs.empty else pd.DataFrame()
-        gaps = long[long["State"].isin(["Gap", "Partial"])] if not long.empty else long
-        if gaps.empty:
-            st.caption("No CS control gaps in scope." if not cs.empty else "No CS Controls data in scope.")
-        else:
-            counts = gaps.groupby(["Control", "State"]).size().reset_index(name="Servers")
-            charts.show(charts.stacked_bars(counts, "Control", "Servers", "State", list(dl.CS_CONTROLS),
-                                            charts.CS_ORDER, charts.CS_COLORS, "Servers", headroom=0.25))
+                top = vulns["OS Family"].value_counts().nlargest(6).rename_axis("Operating system").reset_index(name="Findings")
+                charts.show(charts.ranked_bars(top, "Operating system", "Findings", "Open findings", headroom=0.3))
 
 
-def _inventory_check(data: state.Data) -> None:
-    """Compare the AI Platforms Inventory (the reference) with what the three reports contain."""
-    inventory = data.inventory
-    if inventory.empty:
+def _shorten(text: object, limit: int = 62) -> str:
+    text = " ".join(str(text).split())
+    return text if len(text) <= limit else text[:limit].rstrip() + "…"
+
+
+def _mbss_section(mbss: pd.DataFrame, devices: pd.DataFrame) -> None:
+    """Failed baseline (MBSS) checks: how many, how severe, which controls and applications."""
+    theme.section("MBSS · baseline compliance",
+                  "Failed Minimum Baseline Security Standard checks on the servers in scope. Details are on the MBSS page.")
+    if mbss.empty:
+        st.info("No failed MBSS checks in this scope.")
         return
-    reports = {"Vulnerability report": data.vulns, "MBSS report": data.mbss, "CS Controls report": data.cs}
-    table = inventory[["IP", "Hostname", "AI Platform", "Server Role", "Environment"]].copy()
-    table["Environment"] = table["Environment"].fillna("Not stated")
-    for label, frame in reports.items():
-        present = set(frame["Device Name"]) if not frame.empty else set()
-        table[label] = table["IP"].isin(present).map({True: "Yes", False: "No"})
-    in_any = table[list(reports)].eq("Yes").any(axis=1)
-    table.insert(5, "In any report", in_any.map({True: "Yes", False: "No"}))
-    devices = data.devices.set_index("Device Name")
-    if "Report Application" in devices:
-        table["Name in the reports"] = table["IP"].map(devices["Report Application"])
-        renamed = (table["Name in the reports"].notna()
-                   & (table["Name in the reports"].str.casefold() != table["AI Platform"].str.casefold()))
-    else:
-        renamed = pd.Series(False, index=table.index)
-    set_by_inventory = int((data.devices["Env Source"] == env.SRC_INVENTORY).sum())
+    n = insights.mbss_numbers(mbss, devices)
+    theme.kpis([
+        {"label": "Failed checks", "value": theme.number(n["failed"]), "tone": "primary",
+         "sub": f"{n['controls']:,} different controls", "progress": n["critical"] / n["failed"]},
+        {"label": "Critical", "value": theme.number(n["critical"]), "tone": "alert",
+         "sub": f"{theme.percent(n['critical'], n['failed'])} of failed checks"},
+        {"label": "High", "value": theme.number(n["high"]), "sub": f"{theme.percent(n['high'], n['failed'])} of failed checks"},
+        {"label": "Servers failing a check", "value": theme.number(n["servers"]),
+         "sub": f"of {n['servers_in_scope']:,} servers in scope", "progress": n["servers"] / n["servers_in_scope"]},
+        {"label": "Checks per server", "value": f"{n['per_server']:.0f}", "sub": "failed checks on average"},
+        {"label": "Median days failing", "value": "–" if n["median_days"] is None else f"{n['median_days']:.0f}",
+         "sub": "since the posture last changed"},
+    ])
+    left, right = st.columns([1, 1.25])
+    with left:
+        with st.container(border=True):
+            theme.title("Key insights")
+            theme.points(insights.mbss_points(mbss, devices))
+        with st.container(border=True):
+            theme.title("Failed checks by criticality")
+            counts = mbss["Criticality"].value_counts().rename_axis("Criticality").reset_index(name="Failed checks")
+            charts.show(charts.ordinal_bars(counts, "Criticality", "Failed checks", charts.SEVERITY_ORDER,
+                                            charts.SEVERITY_COLORS, "Failed checks", headroom=0.3))
+    with right:
+        with st.container(border=True):
+            theme.title("Applications with most failed checks", "Top 8, by criticality")
+            top = list(mbss.groupby("Applications").size().nlargest(8).index)
+            counts = (mbss[mbss["Applications"].isin(top)].groupby(["Applications", "Criticality"]).size()
+                      .reset_index(name="Failed checks"))
+            charts.show(charts.stacked_bars(counts, "Applications", "Failed checks", "Criticality", top,
+                                            charts.SEVERITY_ORDER, charts.SEVERITY_COLORS, "Failed checks"))
+        with st.container(border=True):
+            theme.title("Controls failing on most servers", "Top 6")
+            top = (mbss.groupby("Control Description")["Device Name"].nunique().nlargest(6)
+                   .rename_axis("Control").reset_index(name="Servers"))
+            top["Control"] = top["Control"].map(_shorten)
+            top = top.drop_duplicates("Control")
+            charts.show(charts.ranked_bars(top, "Control", "Servers", "Servers failing the control"))
 
-    with st.container(border=True):
-        theme.title("AI Platforms Inventory check",
-                    "The inventory is the reference for AI platform servers: its platform names and environments are "
-                    "used in every page. This compares it with the three reports (all platforms, sidebar filters not applied).")
-        theme.kpis([
-            {"label": "Servers in the inventory", "value": theme.number(len(table)), "tone": "primary",
-             "sub": f"{table['AI Platform'].nunique()} AI platforms"},
-            {"label": "In no report", "value": theme.number((~in_any).sum()), "tone": "alert" if (~in_any).any() else "",
-             "sub": "not scanned, or scanned under another address"},
-            {"label": "Missing from the vulnerability report",
-             "value": theme.number((table["Vulnerability report"] == "No").sum()), "sub": "no open findings or not scanned"},
-            {"label": "Named differently in the reports", "value": theme.number(renamed.sum()),
-             "sub": "the inventory name is shown instead"},
-            {"label": "Environment set by the inventory", "value": theme.number(set_by_inventory),
-             "sub": "servers in the reports"},
-        ])
-        only_missing = st.toggle("Only servers that are in no report", key="o_inventory_missing")
-        shown = table[~in_any] if only_missing else table
-        components.capped_table(shown.sort_values(["In any report", "AI Platform", "IP"]), "overview-inventory",
-                                "ai_inventory_check.csv", height=320)
+
+def _cs_section(cs: pd.DataFrame) -> None:
+    """Cybersecurity control coverage: how many servers are covered, and where the gaps are."""
+    theme.section("CS Controls · security control coverage",
+                  "Antivirus, EDR, SIEM, vulnerability scanning, the Qualys agent and PAM on the servers in scope. "
+                  "Details are on the CS Controls page.")
+    if cs.empty:
+        st.info("No CS Controls data in this scope.")
+        return
+    n = insights.cs_numbers(cs)
+    coverage = insights.control_coverage(cs)
+    cards = [{"label": "Servers with no gap", "value": theme.percent(n["clean"], n["servers"]), "tone": "primary",
+              "sub": f"{n['clean']:,} of {n['servers']:,} servers", "progress": n["clean"] / n["servers"]}]
+    for _, row in coverage.iterrows():
+        cards.append({"label": row["Control"], "value": f"{row['coverage']:.0%}",
+                      "sub": f"{int(row['gaps']):,} gaps · {int(row['in_scope']):,} in scope",
+                      "progress": row["coverage"], "tone": "alert" if row["coverage"] < 0.8 else ""})
+    theme.kpis(cards)
+    left, right = st.columns([1, 1.25])
+    with left:
+        with st.container(border=True):
+            theme.title("Key insights")
+            theme.points(insights.cs_points(cs))
+        with st.container(border=True):
+            theme.title("Applications with most control gaps", "Top 8")
+            by_app = cs.groupby("Applications")["Gaps"].sum().nlargest(8)
+            by_app = by_app[by_app > 0].rename_axis("Applications").reset_index(name="Gaps")
+            if by_app.empty:
+                st.caption("No gaps in this scope.")
+            else:
+                charts.show(charts.ranked_bars(by_app, "Applications", "Gaps", "Control gaps", color=charts.RED))
+    with right:
+        with st.container(border=True):
+            theme.title("Status of each control", "Share of servers")
+            long = dl.cs_long(cs)
+            counts = long.groupby(["Control", "State"]).size().reset_index(name="Servers")
+            charts.show(charts.stacked_bars(counts, "Control", "Servers", "State", list(dl.CS_CONTROLS),
+                                            charts.CS_ORDER, charts.CS_COLORS, "Share of servers", normalize=True))
+        with st.container(border=True):
+            theme.title("Controls missing per server", "Servers by how many controls have a gap or are partial")
+            labels = ["None"] + [f"{count} control{'s' if count > 1 else ''}" for count in range(1, len(dl.CS_CONTROLS) + 1)]
+            missing = cs["Gaps"].clip(0, len(dl.CS_CONTROLS)).astype(int).map(dict(enumerate(labels)))
+            per_server = missing.value_counts().reindex(labels, fill_value=0).rename_axis("Missing").reset_index(name="Servers")
+            per_server = per_server[(per_server["Servers"] > 0) | (per_server["Missing"] == "None")]
+            charts.show(charts.ranked_bars(per_server, "Missing", "Servers", "Servers", order=labels, headroom=0.3))
 
 
 def render() -> None:
@@ -254,6 +288,7 @@ def render() -> None:
         theme.note(f"{unconfirmed:,} of {len(devices):,} servers have no confirmed environment and are treated as "
                    "production. Map them on the Settings page to unlock daytime windows for development servers.")
 
+    theme.section("Vulnerabilities", "Open scanner findings on the servers in scope. Details are on the Vulnerabilities page.")
     _donuts(vulns, devices)
 
     left, right = st.columns(2)
@@ -274,8 +309,11 @@ def render() -> None:
         else:
             st.caption("Nothing is past SLA in this scope.")
 
-    _more_bars(vulns, mbss, cs)
+    _more_bars(vulns)
+    _mbss_section(mbss, devices)
+    _cs_section(cs)
 
+    theme.section("All three checks by application")
     with st.container(border=True):
         theme.title("By application", "Sorted by findings past SLA. Click a column header to re-sort.")
         table = _by_application(vulns, mbss, cs, devices)
@@ -285,4 +323,3 @@ def render() -> None:
                 "Past SLA", format="%d", min_value=0, max_value=int(table["Past SLA"].max()))
         components.capped_table(table, "overview-apps", "applications_overview.csv", column_config=column_config)
 
-    _inventory_check(data)

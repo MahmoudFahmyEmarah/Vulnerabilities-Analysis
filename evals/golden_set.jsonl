@@ -34,3 +34,13 @@
 {"title": "Notepad++ Multiple Security Vulnerabilities", "topic": "Application Issue"}
 {"title": "Jupyter Notebook Open Redirect Vulnerability", "topic": "Application Issue"}
 {"title": "JMX Authentication Not Enabled on Localhost Interface", "topic": "Application Issue"}
+{"title": "SSLv3.0/TLSv1.0 Protocol Weak CBC Mode Server Side Vulnerability (BEAST)", "topic": "Application Issue"}
+{"title": "Microsoft MSHTML Remote Code Execution (RCE) Vulnerability", "topic": "OS Issue"}
+{"title": "User(s) With Blank Password", "topic": "OS Issue"}
+{"title": "Splunk Universal Forwarder Denial of Service (DoS) Vulnerability (SVD-2022-0803)", "topic": "OS Issue"}
+{"title": "HPE System Management Homepage Multiple Vulnerabilities (HPESBMU03753)", "topic": "OS Issue"}
+{"title": "Citrix Workspace App for Windows Privilege Escalation Vulnerability (CTX678036)", "topic": "Application Issue"}
+{"title": "Devolutions Remote Desktop Manager Multiple Vulnerabilities (DEVO-2025-0001)", "topic": "Application Issue"}
+{"title": "Git Arbitrary Code Execution Vulnerability (GHSA-hv9c-4jm9-jh3x)", "topic": "Application Issue"}
+{"title": "Metabase SQL Injection Vulnerability", "topic": "Application Issue"}
+{"title": "Microsoft Outlook Security Update for August 2026", "topic": "Application Issue"}

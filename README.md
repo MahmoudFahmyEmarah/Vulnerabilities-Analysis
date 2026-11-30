@@ -50,18 +50,23 @@ reports; otherwise it is *Not rescanned*. The rules live in `tools/history.py`.
 
 ## Connect the model
 
-Only the endpoint is needed. Any OpenAI-compatible server works (vLLM, Ollama, TGI, LiteLLM).
+Admins list the model endpoints on the **Settings** page (*Model endpoints*): add, edit, reorder, switch off or
+delete them, and test the selected ones with a tiny prompt that carries no project data. They are tried in
+order: when one does not answer (time-out, connection error, 429 or 5xx) the next one does. Two styles:
 
-- On the **Settings** page: enter the endpoint, press *Test connection*, then *Save*; or
-- in `.env` (copy `.env.example`): `LLM_BASE_URL=http://llm-host:8000/v1`; or
-- as an environment variable `LLM_BASE_URL` (used when `.env` has no value).
+- **OpenAI-compatible**: `POST …/v1/chat/completions` (GPT-OSS, Gemma, MiniMax, Qwen on vLLM). No `model`
+  field is sent unless you give one, because internal gateways pick the model per deployment.
+- **Command A / TGI**: `POST …/command/chat`.
 
-The model name is read from the endpoint. When it serves several, `gpt-oss-120b` is preferred, then Qwen
-(`config.yaml` → `llm.preferred_models`). Set `LLM_MODEL` to force one.
+No API key is needed unless an endpoint asks for one. Internal hosts are called without the inherited
+HTTP(S) proxy (switch it on per endpoint if needed); for internal TLS certificates give a CA bundle file, or as
+a temporary workaround switch the certificate check off for that endpoint. Each endpoint can have its own
+answer budget (*Max tokens*); otherwise `llm.max_tokens` (8000) applies, and a cut-off answer is retried once
+with twice the budget. The list is saved in `reference/llm_endpoints.json`, which is git-ignored (it holds
+internal host names) and travels with the CML zip.
 
-The endpoint applies to every user of the app, so on a CML Application the Settings page shows it read-only
-and the environment variables decide. `MODEL_SETTINGS_EDITABLE=1` allows changes from the page again;
-`MODEL_SETTINGS_EDITABLE=0` locks the page anywhere. A saved API key is never shown on the page.
+`LLM_BASE_URL` (in `.env` or the environment) still works: it is tried after the listed endpoints, and its model
+name is read from the endpoint when `LLM_MODEL` is blank.
 
 Without an endpoint everything except the AI buttons works, and the Fix Schedule shows its rule-based draft.
 
@@ -74,7 +79,7 @@ No Dockerfile is needed; CML runs the app in one of its ML Runtimes.
 3. Copy the report files into `latest_Data/` in the project (or upload them later on the Settings page).
 4. **Applications → New Application**
    - Script: `cml_app.py`
-   - Environment variable: `LLM_BASE_URL` = your model endpoint (optional: `LLM_MODEL`, `LLM_API_KEY`)
+   - Model endpoints: add them on the Settings page after the first sign-in (or set `LLM_BASE_URL`)
    - Resource profile: 2 vCPU / 8 GB is enough for the current report sizes
 5. Start it and open the application link.
 
@@ -106,12 +111,33 @@ Check before going live:
 | Email relay (`SMTP_*`), subject, allowed recipient domains | `.env` / environment, `config.yaml` → `email` |
 | Which servers are production or development | Settings page → *Environment mapping* (saved to `reference/environment_overrides.csv`) |
 | AI Platforms Inventory file and platform names | `config.yaml` → `app.ai_inventory`, `app.ai_inventory_names` |
-| OS / application rules | `tools/classifier.py`, checked by `evals/golden_set.jsonl` |
+| OS / application rules | `tools/classifier.py`, checked by `evals/golden_set.jsonl`; your own rules under `config.yaml` → `classification.custom_rules`; single titles on Settings → *OS / application classification* |
 | Prompts | `prompts/` (log changes in `prompts/CHANGELOG.md`) |
 
 How the environment of a server is decided, strongest first: the override file, the AI Platforms Inventory,
 the application name in the latest reports (Prod / DR / NonProd / Dev ...), then the team server list
 (`MS_All_servers.xlsx`). If nothing is known, the server is treated as **production**.
+
+### Who fixes a finding: OS team or application team
+
+Each finding title is given an owner and a confidence:
+
+1. A label set on the Settings page (by a person, or by the model as a second opinion) wins.
+2. Otherwise the title rules decide: your `classification.custom_rules` first, then the built-in rules.
+3. The scan result checks the rule and places titles no rule matches: a table of OS packages means the package
+   manager fixes it (OS team), a Windows update points to the OS team, a file under an application folder to the
+   application team.
+
+Confidence is **High** for a person's label, a custom rule, a vendor OS advisory, or a rule the scan result
+confirms; **Medium** for a rule with nothing to confirm it, or a model label; **Low** when no rule matches and the
+scan result gives no hint, or when the scan result contradicts the rule. Low-confidence titles are listed on the
+Settings page to label by hand or to send to the model. For titles that return every month, add a custom rule.
+
+### Finding a server
+
+The Vulnerabilities, MBSS and CS Controls pages have a *Server* search box. A complete address finds that server
+only; the start of an address (`10.8.174.`) finds the whole range; other text is looked for in the host name.
+Separate several terms with commas.
 
 ### AI Platforms Inventory (reference for AI servers)
 
@@ -127,7 +153,7 @@ it lists:
 production lake (*Accelerate*) are both "AI Data Lake", so they are scheduled together: development first.
 *All AI platforms* at the top of the sidebar's Applications filter picks every platform in the inventory at
 once, and can be combined with other applications.
-The Overview page lists inventory servers that appear in none of the reports. Only IP, host name, platform,
+Only IP, host name, platform,
 role, cluster, project, environment and status are read from the workbook; licence keys and credentials in it
 are ignored. The workbook itself is not committed (`*.xlsx` is in `.gitignore`).
 
@@ -209,13 +235,31 @@ are logged to `observability/logs/auth.jsonl` without passwords. A sign-in lasts
 closed or reloaded. `python -m tools.auth` (add, list, password, role, remove) manages accounts from a terminal;
 `auth` in `config.yaml` holds the settings, and `enabled: false` switches sign-in off. Details: DEPLOYMENT.md.
 
+### Application groups: limiting a user to their applications
+
+On the **Users** page an admin can limit a platform owner to some applications:
+
+- **When adding an account**, pick existing groups, or pick one or more applications and give them a group name
+  (with a single application the name can be left empty and the group takes the application's name).
+- **For an existing account**, change *Application groups this user sees* and save.
+- **Application groups** at the bottom of the page lists the groups, who has them, and lets you create, change or
+  remove one. A group that a user still has cannot be removed.
+
+A limited user sees only the applications of their groups, on every page: Overview, Vulnerabilities, MBSS,
+CS Controls, Trends, Fix Schedule, Run on servers, Email report and the Excel export. The limit is applied where
+the reports are loaded, not only in the tables, and it takes effect on the user's next click. The sidebar says
+what the account is limited to. A user with no group sees every application, and admins always see everything.
+
+Groups are also a filter: every group a user may see appears in the sidebar's *Applications* filter as
+*Group: name*. Groups are stored in `memory/store/app_groups.json` (git-ignored, `auth.groups_file`).
+
 ## Project layout
 
 ```
 app.py              Streamlit entry point (pages and sidebar)
 cml_app.py          launcher for a CML Application
 config.yaml         application settings
-agents/             model gateway (LangChain) and the remediation, scheduler and classifier agents
+agents/             model gateway (endpoints, OpenAI and Command A styles, failover) and the agents
 prompts/            system prompts, templates, few-shot examples, changelog
 tools/              report loaders, OS/application rules, environment resolver, Saudi calendar, SSH runner
 memory/             knowledge base (SQLite): stored recommendations and labels

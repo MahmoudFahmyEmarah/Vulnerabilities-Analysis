@@ -17,15 +17,17 @@ ROW_COLUMNS = ["Applications", "Server Role", "Device Name", "Environment", "Tit
                "Related CVEs", "Report Application"]
 
 
-def _page_filters(frame: pd.DataFrame) -> pd.DataFrame:
+def _page_filters(frame: pd.DataFrame, hostnames: dict[str, str]) -> pd.DataFrame:
     with st.container(border=True):
-        one, two, three, four = st.columns([3, 2.6, 2.4, 2.2])
+        one, two, three = st.columns([3, 2.6, 2.4])
         severities = one.pills("Severity", [s for s in charts.SEVERITY_ORDER if s in set(frame["Severity"])],
                                selection_mode="multi", key="v_severity")
         statuses = two.pills("SLA status", charts.SLA_ORDER, selection_mode="multi", key="v_sla")
         topic = three.pills("Owner", [classifier.OS, classifier.APP], key="v_topic", help=_owner_help())
+        four, five = st.columns(2)
         search = four.text_input("Search title or CVE", key="v_search", placeholder="e.g. log4j, kernel, CVE-2026")
-    mask = pd.Series(True, index=frame.index)
+        on_server = components.server_filter(five, frame, hostnames, "v_server")
+    mask = on_server.copy()
     if severities:
         mask &= frame["Severity"].isin(severities)
     if statuses:
@@ -46,6 +48,7 @@ def _grouped(frame: pd.DataFrame) -> pd.DataFrame:
     grouped = flagged.groupby("Title", sort=False).agg(
         _rank=("_rank", "min"),   # the same title can carry different severities per server: show the worst
         Owner=("Topic", "first"),
+        Confidence=("Topic Confidence", "first"),
         Servers=("Device Name", "nunique"),
         Applications=("Applications", "nunique"),
         **{"Past SLA": ("_breached", "sum"),
@@ -63,20 +66,31 @@ def _owner_help() -> str:
     """How Owner is decided, built from the rules themselves so it cannot go stale."""
     names = {topic: "; ".join(name for name, rule_topic, _ in classifier.RULES if rule_topic == topic)
              for topic in (classifier.OS, classifier.APP)}
-    return ("Who fixes it, decided from the finding's title: the rules are tried in order and the first match "
-            f"wins.  \n**OS team:** {names[classifier.OS]}.  \n**Application team:** {names[classifier.APP]}.  \n"
-            "A title that matches no rule goes to the application team. A finding's detail says which rule "
-            "decided it.")
+    return ("Who fixes it. A label set on the Settings page wins; then the title rules, first match first; the "
+            "scan result is used to check the rule and to place titles no rule matches.  \n"
+            f"**OS team:** {names[classifier.OS]}.  \n**Application team:** {names[classifier.APP]}.  \n"
+            "A finding's detail says what decided it and how sure that is.")
 
 
 def _owner_reason(row: pd.Series) -> str:
-    rule, team = row.get("Topic Rule"), _TEAM.get(row.get("Topic"), _TEAM[classifier.APP])
+    rule, team = str(row.get("Topic Rule")), _TEAM.get(row.get("Topic"), _TEAM[classifier.APP])
+    confidence, evidence = row.get("Topic Confidence") or classifier.LOW, row.get("Topic Evidence") or ""
+    review = " It is listed for review under *Settings → OS / application classification*."
     if rule == classifier.UNMATCHED_RULE:
-        return (f"{team} fixes it by default: no rule matches this title. *Settings → OS / application "
-                "classification* can label such titles with the model.")
-    if rule == classifier.LABEL_RULE:
-        return f"{team} fixes it: the model or a person labelled this title (*Settings → OS / application classification*)."
-    return f"{team} fixes it: the title matches the rule **{rule}** (tools/classifier.py)."
+        reason = f"{team} fixes it by default: no rule matches this title and the scan result gives no hint."
+    elif rule == classifier.LABEL_RULE:
+        who = "a person" if confidence == classifier.HIGH else "the model"
+        reason = f"{team} fixes it: {who} labelled this title."
+    elif rule in classifier.EVIDENCE_TEXT:
+        reason = f"{team} fixes it: {classifier.EVIDENCE_TEXT[rule]}."
+    else:
+        reason = f"{team} fixes it: the title matches the rule **{rule.removeprefix(classifier.CUSTOM_PREFIX)}**"
+        if evidence and confidence == classifier.LOW:
+            reason += f", but {evidence}"
+        elif evidence and confidence == classifier.HIGH:
+            reason += f", and {evidence}"
+        reason += "."
+    return f"{reason} Confidence: **{confidence}**." + (review if confidence == classifier.LOW else "")
 
 
 def _port(value: object) -> str:
@@ -159,7 +173,7 @@ def render() -> None:
         st.info("No open vulnerabilities in this scope. Check the sidebar filters or add the report on the Settings page.")
         return
 
-    frame = _page_filters(vulns)
+    frame = _page_filters(vulns, state.hostnames(data))
     if frame.empty:
         st.info("No findings match these filters.")
         return

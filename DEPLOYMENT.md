@@ -54,15 +54,16 @@ sign in, but the page is plain HTTP: put it behind HTTPS (a reverse proxy) or us
    - **Script:** `cml_app.py` (it listens on `127.0.0.1:$CDSW_APP_PORT`, which is what CML expects)
    - **Runtime:** the same Python 3.11+ runtime
    - **Resource profile:** 2 vCPU and 8 GB is enough for the current report sizes
-   - **Environment variables:** those in section 3, at least `LLM_BASE_URL`
-6. **Start it**, open the application link and sign in.
+   - **Environment variables:** those in section 3, if you use them (none is required)
+6. **Start it**, open the application link and sign in. On **Settings**, check *Model endpoints* (use
+   *Test selected*) and *Reference files* (the AI Platforms Inventory must show its platforms).
 
 **Check before going live:**
 
 - **Access:** everyone signs in to the dashboard, and CML adds its own login in front. Keep the application
   restricted to your team as well.
 - **Network from the CML pod:**
-  - to the model endpoint;
+  - to the model endpoints (*Test selected* on Settings shows which ones answer);
   - SSH port 22 to the servers, for Run on servers;
   - the SMTP relay, for Email report.
 
@@ -87,12 +88,11 @@ On another machine these go in `.env`; on CML they go in the application's envir
 
 | Variable | Needed for | Notes |
 |---|---|---|
-| `LLM_BASE_URL` | AI recommendations, AI schedule, AI classification | Any OpenAI-compatible endpoint, e.g. `http://llm-host:8000/v1` |
-| `LLM_MODEL` | optional | Blank means the endpoint's model (gpt-oss-120b is preferred) |
-| `LLM_API_KEY` | only if the endpoint needs one | |
+| `LLM_BASE_URL` | optional | One more OpenAI-compatible endpoint, tried after those on the Settings page, e.g. `http://llm-host:8000/v1` |
+| `LLM_MODEL` | optional | For `LLM_BASE_URL`: blank means the endpoint's model (gpt-oss-120b is preferred) |
+| `LLM_API_KEY` | only if `LLM_BASE_URL` needs one | |
 | `SMTP_HOST`, `SMTP_PORT` (587), `SMTP_STARTTLS` (true), `SMTP_SSL` (false), `SMTP_USERNAME`, `SMTP_PASSWORD`, `SMTP_FROM` | sending from Email report | Without them the page still offers the `.eml` download |
 | `DATA_DIR` | optional | Reads reports from another folder instead of `latest_Data/` |
-| `MODEL_SETTINGS_EDITABLE` | optional | On CML the Settings page can't change the model endpoint; `1` unlocks it, `0` locks it anywhere |
 
 ### `config.yaml`
 
@@ -126,6 +126,27 @@ The rules. Changes also apply without a restart.
   - `known_hosts_file`.
 - `llm_input`: mask IP addresses before they go to the model, and the staff-name columns that are never sent.
 
+### Model endpoints (Settings page)
+
+The endpoints are listed, in the order they are tried, on **Settings → Model endpoints**, and saved in
+`reference/llm_endpoints.json` (git-ignored; the CML zip includes it). For each one:
+
+| Field | Meaning |
+|---|---|
+| Name, URL | OpenAI style: the base URL, `…/v1` or the full `…/v1/chat/completions`. Command A style: `…/command/chat` |
+| Style | *OpenAI-compatible* or *Command A / TGI* |
+| Model name to send | Blank (the default): no `model` field is sent and the deployment picks the model |
+| API key | Optional; sent as a Bearer token only when set, never shown again |
+| Max tokens | The answer budget for this endpoint; 0 uses `llm.max_tokens` |
+| On | Off keeps the endpoint in the list without calling it |
+| Check the TLS certificate / CA bundle file | Give the corporate CA bundle for internal certificates; switching the check off is a temporary workaround |
+| Use the system proxy | Off (the default): `HTTP(S)_PROXY` is ignored, as internal hosts need |
+| Separate system message | Off (the default): the instructions go at the top of the user message, which every deployment accepts |
+| Position | The order in the failover chain |
+
+*Test selected* sends only "Reply with exactly this text and nothing else: ENDPOINT_OK" to the chosen endpoints
+and shows each one's result, time and error.
+
 ### Accounts and roles
 
 There are two roles. **Admins** see every page, including **Settings** and **Users**. **Platform owners** see every
@@ -147,6 +168,9 @@ python -m tools.auth remove <name>
 
 ### In the app (Settings page, admins only)
 
+- Manage the model endpoints (above).
+- *Reference files*: see whether the AI Platforms Inventory and the team server list are there and what they hold,
+  and upload a new copy (it is checked before it replaces the current file).
 - Upload reports and fix a report's week.
 - Map servers to production or development (saved to `reference/environment_overrides.csv`); unmapped servers
   count as production.
@@ -154,7 +178,7 @@ python -m tools.auth remove <name>
 
 ## Minimum to get going
 
-Python with the libraries installed, the three reports and a first admin account. Add `LLM_BASE_URL` for the AI features, the
+Python with the libraries installed, the three reports and a first admin account. Add model endpoints on the Settings page for the AI features, the
 `SMTP_*` settings to send email, and SSH access plus `known_hosts` for Run on servers.
 
 ## Troubleshooting
@@ -167,3 +191,6 @@ Python with the libraries installed, the three reports and a first admin account
 | Uploading a report on the Settings page gives a 403 on CML | The CML proxy blocks Streamlit's upload check | Add `STREAMLIT_SERVER_ENABLE_XSRF_PROTECTION=false` and `STREAMLIT_SERVER_ENABLE_CORS=false` to the application, or copy the files into `latest_Data/` |
 | The sign-in page says *No accounts exist yet* | `memory/store/users.json` has no accounts | Run `python -m tools.auth add <name> --role admin` in a terminal in the project folder, then reload the page |
 | An admin forgot their password, or an account is locked after wrong passwords | A lock lasts `auth.lockout_minutes` (15) | Another admin sets a new password on the Users page (this also lifts the lock), or run `python -m tools.auth password <name>` in a terminal |
+| The Applications filter has no AI platform names or *All AI platforms*, and Overview says the AI Platforms Inventory is missing | `reference/AI Platforms Inventory -V2.0.xlsx` is not in the project. Projects created from Git never have it: `*.xlsx` files are not in Git | Upload it on **Settings → Reference files**, or copy it into `reference/`; the CML zip includes it |
+| *Test selected* says *could not connect … getaddrinfo failed* | The machine cannot resolve the endpoint's host name (not on the corporate network or DNS) | Run the app where the internal names resolve (CML), or check the URL |
+| *Test selected* says *certificate verify failed* | The endpoint uses an internal certificate authority | Give the CA bundle file for that endpoint; switch the certificate check off only as a temporary workaround |

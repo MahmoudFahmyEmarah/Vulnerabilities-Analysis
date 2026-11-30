@@ -94,11 +94,23 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:  # noqa: N802
         body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or b"{}")
         requests_seen.append({"path": self.path, "keys": sorted(body.keys())})
+        if "/broken" in self.path:   # an endpoint whose ingress answers with an HTML 503
+            data = b"<html><body>503 Service Unavailable</body></html>"
+            self.send_response(503)
+            self.send_header("Content-Type", "text/html")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+            return
+        if self.path.rstrip("/").endswith("/command/chat"):   # Command A / TGI style
+            message = str(body.get("message", ""))
+            self._send({"generated_text": "ENDPOINT_OK" if "ENDPOINT_OK" in message else json.dumps(answer_for(message))})
+            return
         if not self.path.rstrip("/").endswith("/chat/completions"):
             self._send({"error": {"message": f"unsupported path {self.path}"}}, 404)
             return
         prompt = "\n".join(str(m.get("content", "")) for m in body.get("messages", []) if m.get("role") == "user")
-        content = json.dumps(answer_for(prompt))
+        content = "ENDPOINT_OK" if "ENDPOINT_OK" in prompt else json.dumps(answer_for(prompt))
         self._send({
             "id": "mock-1", "object": "chat.completion", "created": 0, "model": body.get("model", MODEL_NAME),
             "choices": [{"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": content}}],

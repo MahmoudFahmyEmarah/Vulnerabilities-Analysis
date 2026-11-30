@@ -7,7 +7,7 @@ from __future__ import annotations
 import streamlit as st
 
 import settings
-from agents import base_agent
+from agents import gateway
 from tools import auth
 from ui import account, state, theme
 from ui.views import (cs_controls, email_report, login, mbss, overview, remote, schedule, settings_page, trends, users,
@@ -44,10 +44,16 @@ data = state.load()
 state.sidebar_filters(data)
 with st.sidebar:
     st.divider()
-    if base_agent.is_configured():
-        st.caption(f"Model endpoint: {base_agent.llm_settings().base_url}")
+    active = gateway.active_endpoints()
+    if active:
+        st.caption(f"Model: {active[0].label}" + (f" (+{len(active) - 1} fallback)" if len(active) > 1 else ""))
     else:
         st.caption("Model endpoint: not configured" + (" (Settings)." if user["role"] == auth.ADMIN else "."))
 account.sidebar()
+
+access = account.access()
+if access is not None and data.devices.empty:
+    st.warning("Your account is limited to " + ", ".join(access["groups"]) + ", and none of those applications "
+               "is in the loaded reports. Ask an admin to check your access on the Users page.")
 
 page.run()

@@ -11,7 +11,7 @@ from typing import Any
 
 import streamlit as st
 
-from tools import auth
+from tools import auth, groups
 
 USER = "auth_user"
 
@@ -32,6 +32,20 @@ def current_user() -> dict[str, Any] | None:
         return None
     user["role"] = account.get("role", auth.OWNER)   # a role change applies at once
     return user
+
+
+def access() -> dict[str, Any] | None:
+    """What limits the signed-in user: None when nothing does (admins, owners without a group, or sign-in
+    switched off), else {"groups": [names], "applications": frozenset}. Read on every run, so a change on
+    the Users page applies at once."""
+    user = current_user()
+    if not user or not auth.enabled() or user["role"] == auth.ADMIN:
+        return None
+    allowed = groups.allowed_applications(user["name"])
+    if allowed is None:
+        return None
+    names = auth.load_users().get(user["name"], {}).get("groups") or []
+    return {"groups": list(names), "applications": allowed}
 
 
 def is_admin() -> bool:

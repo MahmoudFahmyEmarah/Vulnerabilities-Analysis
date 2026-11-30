@@ -9,3 +9,4 @@ memory/store/
 observability/logs/
 reference/environment_overrides.csv
 dist/
+reference/llm_endpoints.json
