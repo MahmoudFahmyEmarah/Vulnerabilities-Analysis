@@ -93,7 +93,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:  # noqa: N802
         body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or b"{}")
-        requests_seen.append({"path": self.path, "keys": sorted(body.keys())})
+        requests_seen.append({"path": self.path, "keys": sorted(body.keys()),
+                              "bearer": self.headers.get("Authorization", "").removeprefix("Bearer ")})
         if "/broken" in self.path:   # an endpoint whose ingress answers with an HTML 503
             data = b"<html><body>503 Service Unavailable</body></html>"
             self.send_response(503)

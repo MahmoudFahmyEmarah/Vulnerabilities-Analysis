@@ -91,6 +91,7 @@ On another machine these go in `.env`; on CML they go in the application's envir
 | `LLM_BASE_URL` | optional | One more OpenAI-compatible endpoint, tried after those on the Settings page, e.g. `http://llm-host:8000/v1` |
 | `LLM_MODEL` | optional | For `LLM_BASE_URL`: blank means the endpoint's model (gpt-oss-120b is preferred) |
 | `LLM_API_KEY` | only if `LLM_BASE_URL` needs one | |
+| `LITELLM_API_KEY` (or any name) | endpoints that read their key from a variable | The LiteLLM endpoints read it; set it in `.env` locally and in the application's environment variables on CML |
 | `SMTP_HOST`, `SMTP_PORT` (587), `SMTP_STARTTLS` (true), `SMTP_SSL` (false), `SMTP_USERNAME`, `SMTP_PASSWORD`, `SMTP_FROM` | sending from Email report | Without them the page still offers the `.eml` download |
 | `DATA_DIR` | optional | Reads reports from another folder instead of `latest_Data/` |
 
@@ -137,6 +138,7 @@ The endpoints are listed, in the order they are tried, on **Settings → Model e
 | Style | *OpenAI-compatible* or *Command A / TGI* |
 | Model name to send | Blank (the default): no `model` field is sent and the deployment picks the model |
 | API key | Optional; sent as a Bearer token only when set, never shown again |
+| API key from variable | Optional; the name of a variable in `.env` or the environment that holds the key, e.g. `LITELLM_API_KEY`. Keeps the key out of the endpoints file and the CML zip |
 | Max tokens | The answer budget for this endpoint; 0 uses `llm.max_tokens` |
 | On | Off keeps the endpoint in the list without calling it |
 | Check the TLS certificate / CA bundle file | Give the corporate CA bundle for internal certificates; switching the check off is a temporary workaround |

@@ -290,3 +290,8 @@ def test_saved_endpoints_fail_over_and_speak_both_styles(tmp_path, monkeypatch):
     assert "model" not in mock_llm.requests_seen[seen]["keys"]                 # no model name unless one is set
     health = {h.endpoint: h for h in gateway.probe_all(gateway.saved_endpoints())}
     assert health["Command A"].ok and health["Off"].ok and not health["Down"].ok and "503" in health["Down"].error
+
+    monkeypatch.setenv("TEST_GATEWAY_KEY", "key-from-a-variable")   # LiteLLM style: model named, key from a variable
+    keyed = gateway.Endpoint(name="Keyed", url=f"{base}/v1", model="some-model", api_key_env="TEST_GATEWAY_KEY")
+    assert gateway.probe(keyed).ok
+    assert mock_llm.requests_seen[-1]["bearer"] == "key-from-a-variable" and "model" in mock_llm.requests_seen[-1]["keys"]

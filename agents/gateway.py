@@ -45,6 +45,7 @@ class Endpoint:
     style: str = OPENAI
     model: str = ""                 # sent only when set (openai style); blank = the deployment decides
     api_key: str = field(default="", repr=False)   # optional bearer token
+    api_key_env: str = ""           # or the name of a variable (.env or environment) that holds the key
     enabled: bool = True
     verify_tls: bool = True
     ca_bundle: str = ""             # path to a corporate CA bundle; preferred over switching verification off
@@ -65,6 +66,18 @@ class Endpoint:
     @property
     def label(self) -> str:
         return self.name + (f" ({self.model})" if self.model else "")
+
+    def key(self) -> str:
+        """The bearer token: the saved key, else the variable named in api_key_env, else none."""
+        return self.api_key or (env_value(self.api_key_env) if self.api_key_env else "")
+
+
+def env_value(name: str) -> str:
+    """A variable from .env (re-read every time, like the other model settings), else the process environment."""
+    from dotenv import dotenv_values
+
+    saved = dotenv_values(settings.ENV_FILE) if settings.ENV_FILE.exists() else {}
+    return (saved.get(name) or os.getenv(name) or "").strip()
 
 
 class EndpointError(RuntimeError):
@@ -224,8 +237,8 @@ def post(endpoint: Endpoint, messages: list[dict[str, str]], *, max_tokens: int,
     """One request to one endpoint. Raises EndpointError."""
     payload = _payload(endpoint, messages, max_tokens, temperature, json_mode, reasoning_effort)
     headers = {"Content-Type": "application/json", "Accept": "application/json"}
-    if endpoint.api_key:
-        headers["Authorization"] = "Bearer " + endpoint.api_key
+    if endpoint.key():
+        headers["Authorization"] = "Bearer " + endpoint.key()
     try:
         with _client(endpoint, timeout) as client:
             response = client.post(endpoint.chat_url(), json=payload, headers=headers)
