@@ -58,7 +58,9 @@ order: when one does not answer (time-out, connection error, 429 or 5xx) the nex
   field is sent unless you give one, because internal gateways pick the model per deployment.
 - **Command A / TGI**: `POST …/command/chat`.
 
-No API key is needed unless an endpoint asks for one. Internal hosts are called without the inherited
+No API key is needed unless an endpoint asks for one; a key can be saved with the endpoint or, better, read from
+a variable such as `LITELLM_API_KEY` in `.env` or the environment (*API key from variable*). LiteLLM routes by
+model name, so its endpoints set *Model name to send*. Internal hosts are called without the inherited
 HTTP(S) proxy (switch it on per endpoint if needed); for internal TLS certificates give a CA bundle file, or as
 a temporary workaround switch the certificate check off for that endpoint. Each endpoint can have its own
 answer budget (*Max tokens*); otherwise `llm.max_tokens` (8000) applies, and a cut-off answer is retried once

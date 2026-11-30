@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+import re
 import uuid
 from dataclasses import replace
 from datetime import date, datetime, time
@@ -38,7 +39,8 @@ def _endpoint_rows(endpoints: list[gateway.Endpoint]) -> pd.DataFrame:
         "URL called": e.chat_url(), "Model sent": e.model or "–", "On": e.enabled,
         "TLS check": "CA bundle" if e.ca_bundle else ("yes" if e.verify_tls else "off"),
         "Proxy": "system" if e.use_proxy else "none", "Max tokens": e.max_tokens or "default",
-        "API key": "set" if e.api_key else "–",
+        "API key": "saved" if e.api_key else (
+            f"{e.api_key_env} ({'found' if gateway.env_value(e.api_key_env) else 'MISSING'})" if e.api_key_env else "–"),
         "Managed": "here" if e.source == gateway.SETTINGS_SOURCE else "LLM_BASE_URL (environment)",
     } for number, e in enumerate(endpoints, 1)])
 
@@ -77,13 +79,18 @@ def _edit_endpoint(saved: list[gateway.Endpoint]) -> None:
                                   "Command A style: …/command/chat.")
         style = three.selectbox("Style", list(gateway.STYLES), index=list(gateway.STYLES).index(current.style),
                                 format_func=gateway.STYLES.get)
-        four, five, six = st.columns([2, 2, 1])
+        four, five, key_var_column, six = st.columns([2, 2, 2, 1])
         model = four.text_input("Model name to send (optional)", value=current.model,
-                                help="Blank: no model field is sent and the deployment picks the model. Set it only "
-                                     "if the server asks for one.")
+                                help="Blank: no model field is sent and the deployment picks the model. Set it when "
+                                     "the server routes by model name, as LiteLLM does.")
         key = five.text_input("API key (optional)", type="password", value="",
                               placeholder="A key is saved; blank keeps it" if current.api_key else "None needed",
-                              help="Sent as a Bearer token only when set. Stored in the endpoints file, never shown.")
+                              help="Sent as a Bearer token only when set. Stored in the endpoints file, never shown. "
+                                   "Prefer the variable on the right, which keeps the key out of that file.")
+        key_variable = key_var_column.text_input(
+            "API key from variable (optional)", value=current.api_key_env, placeholder="LITELLM_API_KEY",
+            help="The name of a variable in .env or in the environment (on CML: the application's environment "
+                 "variables) that holds the key. Used when no key is saved here.")
         max_tokens = six.number_input("Max tokens", 0, 200_000, int(current.max_tokens), step=1000,
                                       help="The answer budget for this endpoint; 0 = llm.max_tokens in config.yaml. "
                                            "A cut-off answer is retried once with twice the budget.")
@@ -115,9 +122,13 @@ def _edit_endpoint(saved: list[gateway.Endpoint]) -> None:
         if ca_bundle.strip() and not Path(ca_bundle.strip()).is_file():
             st.error(f"The CA bundle file {ca_bundle.strip()} does not exist where the app runs.")
             return
+        if key_variable.strip() and not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key_variable.strip()):
+            st.error("The key variable must be a variable name such as LITELLM_API_KEY, not the key itself.")
+            return
         updated = gateway.Endpoint(
             name=name.strip(), url=url.strip(), style=style, model=model.strip(),
-            api_key="" if forget else (key.strip() or current.api_key), enabled=enabled, verify_tls=verify,
+            api_key="" if forget else (key.strip() or current.api_key), api_key_env=key_variable.strip(),
+            enabled=enabled, verify_tls=verify,
             ca_bundle=ca_bundle.strip(), use_proxy=proxy, system_role=system_role, max_tokens=int(max_tokens),
             id=current.id or uuid.uuid4().hex[:8])
         others = [e for e in saved if e.id != updated.id]
