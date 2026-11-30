@@ -114,8 +114,11 @@ def _enrich(signatures: tuple, overrides_sig: tuple, server_sig: tuple, config_s
     vulns = with_environment(frames[dl.VULN])
     if not vulns.empty:
         vulns = dl.add_sla(vulns, config["sla_days"], int(config["sla_due_soon_days"]))
-        topics = classifier.classify_titles(vulns["Title"], KnowledgeBase().topic_labels())
-        vulns["Topic"], vulns["Topic Rule"] = topics["Topic"], topics["Topic Rule"]
+        kb = KnowledgeBase()
+        topics = classifier.classify_findings(vulns, kb.topic_labels(), kb.topic_label_sources(),
+                                              (config.get("classification") or {}).get("custom_rules"))
+        for column in topics.columns:   # Topic, Topic Rule, Topic Confidence, Topic Evidence
+            vulns[column] = topics[column]
         os_names = {name: classifier.os_family(name) for name in vulns["Operating System"].dropna().unique()}
         vulns["OS Family"] = vulns["Operating System"].map(os_names).fillna("Other / unknown")
     return Data(vulns, with_environment(frames[dl.MBSS]), with_environment(frames[dl.CS]), devices, files, errors,
@@ -129,7 +132,8 @@ def _file_sig(path: Path) -> tuple:
 def _labels_sig() -> str:
     """Fingerprint of the stored OS / application labels: changes when a label is added or changed, not only
     when their number does, so a relabelled title refreshes the cached data."""
-    labels = sorted(KnowledgeBase().topic_labels().items())
+    kb = KnowledgeBase()
+    labels = sorted(kb.topic_labels().items()), sorted(kb.topic_label_sources().items())
     return hashlib.sha1(repr(labels).encode("utf-8")).hexdigest()
 
 
@@ -421,6 +425,18 @@ def scope_label() -> str:
             picked.append(others[0] if len(others) == 1 else f"{len(others)} applications")
         parts.append(" + ".join(picked))
     return " · ".join(parts)
+
+
+def hostnames(data: Data) -> dict[str, str]:
+    """Address -> host name, from the CS Controls report and the AI inventory, for the server search."""
+    names: dict[str, str] = {}
+    if not data.inventory.empty:
+        known = data.inventory.dropna(subset=["Hostname"])
+        names.update(zip(known["IP"], known["Hostname"].astype(str)))
+    if not data.cs.empty and "Host Name" in data.cs:
+        known = data.cs.dropna(subset=["Host Name"])
+        names.update(zip(known["Device Name"], known["Host Name"].astype(str)))
+    return names
 
 
 def as_of(frame: pd.DataFrame, column: str) -> str:

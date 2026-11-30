@@ -14,14 +14,16 @@ FAILING_BUCKETS = [(-1, 30, "0–30"), (30, 90, "31–90"), (90, 180, "91–180"
                    (365, 10**6, "Over 365")]
 
 
-def _page_filters(frame: pd.DataFrame) -> pd.DataFrame:
+def _page_filters(frame: pd.DataFrame, hostnames: dict[str, str]) -> pd.DataFrame:
     with st.container(border=True):
-        one, two, three = st.columns([3, 2, 2.5])
+        one, two = st.columns([3, 2])
         levels = one.pills("Criticality", [s for s in charts.SEVERITY_ORDER if s in set(frame["Criticality"])],
                            selection_mode="multi", key="m_criticality")
         family = two.pills("Baseline", sorted(frame["OS Family"].dropna().unique()), key="m_os")
+        three, four = st.columns(2)
         search = three.text_input("Search control", key="m_search", placeholder="e.g. sshd, audit, password")
-    mask = pd.Series(True, index=frame.index)
+        on_server = components.server_filter(four, frame, hostnames, "m_server")
+    mask = on_server.copy()
     if levels:
         mask &= frame["Criticality"].isin(levels)
     if family:
@@ -112,7 +114,7 @@ def render() -> None:
     if mbss.empty:
         st.info("No failed MBSS checks in this scope. Check the sidebar filters or add the report on the Settings page.")
         return
-    frame = _page_filters(mbss)
+    frame = _page_filters(mbss, state.hostnames(data))
     if frame.empty:
         st.info("No controls match these filters.")
         return

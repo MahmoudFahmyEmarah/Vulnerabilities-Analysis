@@ -25,7 +25,7 @@ _CSS = f"""
   --red: {RED}; --ink: {INK}; --muted: {MUTED}; --line: #E8E1F3; --card: #FFFFFF;
 }}
 .block-container {{ padding-top: 3.2rem; padding-bottom: 3rem; max-width: 1500px; }}
-.sp-hero, .sp-kpis, .sp-note, .sp-title, .sp-caption, .sp-badge, .sp-facts, .sp-text {{
+.sp-hero, .sp-kpis, .sp-note, .sp-title, .sp-caption, .sp-badge, .sp-facts, .sp-text, .sp-section, .sp-points {{
   font-family: system-ui, -apple-system, "Segoe UI", sans-serif; }}
 
 .sp-hero {{
@@ -61,6 +61,11 @@ _CSS = f"""
 
 .sp-title {{ font-size: 12px; letter-spacing: .12em; text-transform: uppercase; color: var(--p700); font-weight: 700; margin: 2px 0 2px; }}
 .sp-caption {{ font-size: 12px; color: var(--muted); margin: 0 0 6px; }}
+.sp-section {{ border-top: 1px solid var(--line); margin: 22px 0 6px; padding-top: 16px; }}
+.sp-section h2 {{ font-size: 19px; font-weight: 700; color: var(--ink); margin: 0; padding: 0; line-height: 1.3; }}
+.sp-section p {{ font-size: 13px; color: var(--muted); margin: 2px 0 0; }}
+.sp-points {{ margin: 4px 0 2px; padding-left: 18px; font-size: 13.5px; line-height: 1.55; color: var(--ink); }}
+.sp-points li {{ margin-bottom: 5px; }}
 .sp-badge {{ display: inline-block; padding: 2px 10px; border-radius: 999px; font-size: 12px; font-weight: 600;
   background: var(--p50); color: var(--p700); border: 1px solid var(--p200); margin: 0 6px 6px 0; }}
 .sp-badge.solid {{ background: var(--p700); color: #fff; border-color: var(--p700); }}
@@ -131,6 +136,18 @@ def kpis(cards: list[dict[str, Any]]) -> None:
 def title(text: str, caption: str = "") -> None:
     extra = f'<div class="sp-caption">{esc(caption)}</div>' if caption else ""
     st.html(f'<div class="sp-title">{esc(text)}</div>{extra}')
+
+
+def section(heading: str, caption: str = "") -> None:
+    """A heading that starts a new part of a page."""
+    extra = f"<p>{esc(caption)}</p>" if caption else ""
+    st.html(f'<div class="sp-section"><h2>{esc(heading)}</h2>{extra}</div>')
+
+
+def points(items: list[str]) -> None:
+    """A bullet list of plain sentences (escaped: they can contain names from the reports)."""
+    if items:
+        st.html('<ul class="sp-points">' + "".join(f"<li>{esc(item)}</li>" for item in items) + "</ul>")
 
 
 def badges(items: list[tuple[str, str]]) -> None:

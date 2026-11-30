@@ -72,6 +72,13 @@ def render() -> None:
         st.info("No CS Controls data in this scope. Check the sidebar filters or add the report on the Settings page.")
         return
 
+    with st.container(border=True):
+        search, _ = st.columns([1, 1])
+        cs = cs[components.server_filter(search, cs, state.hostnames(data), "c_server")]
+    if cs.empty:
+        st.info("No server in the CS Controls report matches this search.")
+        return
+
     long = dl.cs_long(cs)
     per_control = _coverage(long, ["Control"]).set_index("Control").reindex(list(dl.CS_CONTROLS)).dropna(subset=["in_scope"])
     clean = int((cs["Gaps"] == 0).sum())

@@ -10,10 +10,24 @@ import settings
 from agents import base_agent
 from agents.base_agent import AgentError
 from memory.knowledge_base import KnowledgeBase
+from tools import server_search
 from ui import state, theme
 from workflows import playbook, recommend
 
 _RESTART = {"none": ("No restart", "gray"), "service": ("Service restart", "orange"), "host": ("Host reboot", "red")}
+
+
+def server_filter(where: Any, frame: pd.DataFrame, hostnames: dict[str, str], key: str) -> pd.Series:
+    """A "Server" search box in ``where``; returns which rows of ``frame`` match it (all when empty)."""
+    query = where.text_input(
+        "Server (IP or host name)", key=key, placeholder="e.g. 10.9.2.221 or 10.8.174. or kts",
+        help="A complete address finds that server only. The start of an address (10.8.174.) finds every "
+             "server in that range. Other text is looked for in the host name. Separate several with commas.")
+    found = server_search.mask(frame, query, hostnames)
+    if query and query.strip():
+        servers = frame.loc[found, "Device Name"].nunique() if "Device Name" in frame else int(found.sum())
+        where.caption(f"{servers:,} server(s) match." if servers else "No server matches.")
+    return found
 
 
 def selected_row(event: Any) -> int | None:

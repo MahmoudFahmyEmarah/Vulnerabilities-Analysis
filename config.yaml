@@ -43,6 +43,16 @@ sla_days:
   Minimal: 60
 sla_due_soon_days: 3
 
+# Who fixes a finding: the OS team or the application team (tools/classifier.py explains the rules).
+classification:
+  # Your own title rules, tried before the built-in ones. Use them for recurring titles whose owner is a
+  # team decision, for example monthly Microsoft Office updates. "pattern" is a case-insensitive regular
+  # expression matched against the finding title; "owner" is OS or Application.
+  custom_rules: []
+  # custom_rules:
+  #   - {name: Office is patched with Windows Update, owner: OS, pattern: "^microsoft (office|outlook) "}
+  #   - {name: SQL Server belongs to the DBAs, owner: Application, pattern: "microsoft sql server"}
+
 auth:
   # Sign-in with two roles: admin (every page, plus Settings and Users) and platform owner (every page
   # except those two). Accounts live in users_file, which is git-ignored; passwords only as salted hashes.

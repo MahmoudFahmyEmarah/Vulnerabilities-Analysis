@@ -111,12 +111,33 @@ Check before going live:
 | Email relay (`SMTP_*`), subject, allowed recipient domains | `.env` / environment, `config.yaml` → `email` |
 | Which servers are production or development | Settings page → *Environment mapping* (saved to `reference/environment_overrides.csv`) |
 | AI Platforms Inventory file and platform names | `config.yaml` → `app.ai_inventory`, `app.ai_inventory_names` |
-| OS / application rules | `tools/classifier.py`, checked by `evals/golden_set.jsonl` |
+| OS / application rules | `tools/classifier.py`, checked by `evals/golden_set.jsonl`; your own rules under `config.yaml` → `classification.custom_rules`; single titles on Settings → *OS / application classification* |
 | Prompts | `prompts/` (log changes in `prompts/CHANGELOG.md`) |
 
 How the environment of a server is decided, strongest first: the override file, the AI Platforms Inventory,
 the application name in the latest reports (Prod / DR / NonProd / Dev ...), then the team server list
 (`MS_All_servers.xlsx`). If nothing is known, the server is treated as **production**.
+
+### Who fixes a finding: OS team or application team
+
+Each finding title is given an owner and a confidence:
+
+1. A label set on the Settings page (by a person, or by the model as a second opinion) wins.
+2. Otherwise the title rules decide: your `classification.custom_rules` first, then the built-in rules.
+3. The scan result checks the rule and places titles no rule matches: a table of OS packages means the package
+   manager fixes it (OS team), a Windows update points to the OS team, a file under an application folder to the
+   application team.
+
+Confidence is **High** for a person's label, a custom rule, a vendor OS advisory, or a rule the scan result
+confirms; **Medium** for a rule with nothing to confirm it, or a model label; **Low** when no rule matches and the
+scan result gives no hint, or when the scan result contradicts the rule. Low-confidence titles are listed on the
+Settings page to label by hand or to send to the model. For titles that return every month, add a custom rule.
+
+### Finding a server
+
+The Vulnerabilities, MBSS and CS Controls pages have a *Server* search box. A complete address finds that server
+only; the start of an address (`10.8.174.`) finds the whole range; other text is looked for in the host name.
+Separate several terms with commas.
 
 ### AI Platforms Inventory (reference for AI servers)
 
@@ -132,7 +153,7 @@ it lists:
 production lake (*Accelerate*) are both "AI Data Lake", so they are scheduled together: development first.
 *All AI platforms* at the top of the sidebar's Applications filter picks every platform in the inventory at
 once, and can be combined with other applications.
-The Overview page lists inventory servers that appear in none of the reports. Only IP, host name, platform,
+Only IP, host name, platform,
 role, cluster, project, environment and status are read from the workbook; licence keys and credentials in it
 are ignored. The workbook itself is not committed (`*.xlsx` is in `.gitignore`).
 

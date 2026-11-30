@@ -506,36 +506,122 @@ def _environment_section(data: state.Data) -> None:
                    f"({settings.load_config()['app'].get('ai_inventory', 'not configured')}).")
 
 
+_KEEP, _REMOVE = "", "Remove the label"
+
+
+def _title_table(vulns: pd.DataFrame, titles: pd.Series) -> pd.DataFrame:
+    """One row per title in ``titles``: how many findings and servers, who fixes it now and why."""
+    rows = vulns[titles]
+    table = rows.groupby("Title", sort=False).agg(
+        Findings=("Title", "size"), Servers=("Device Name", "nunique"), Owner=("Topic", "first"),
+        **{"Decided by": ("Topic Rule", "first"), "Confidence": ("Topic Confidence", "first"),
+           "Scan result says": ("Topic Evidence", "first")}).reset_index()
+    table["Set owner"] = _KEEP
+    return table.sort_values("Findings", ascending=False)
+
+
+def _label_editor(table: pd.DataFrame, key: str, removable: bool) -> dict[str, str]:
+    """Editable "Set owner" column. Returns {title: chosen value} for the rows that were changed."""
+    options = [_KEEP, classifier.OS, classifier.APP] + ([_REMOVE] if removable else [])
+    edited = st.data_editor(
+        table, hide_index=True, key=key, height=min(420, 38 + 35 * len(table)),
+        disabled=[c for c in table.columns if c != "Set owner"],
+        column_order=["Title", "Set owner"] + [c for c in table.columns if c not in ("Title", "Set owner")],
+        column_config={"Title": st.column_config.TextColumn(width="large"),
+                       "Set owner": st.column_config.SelectboxColumn("Set owner", options=options, required=True,
+                                                                     help="Choose who fixes this title, then save.")})
+    chosen = edited[edited["Set owner"].astype(str) != _KEEP]
+    return dict(zip(chosen["Title"], chosen["Set owner"]))
+
+
+def _save_labels(chosen: dict[str, str]) -> None:
+    kb = KnowledgeBase()
+    remove = [title for title, value in chosen.items() if value == _REMOVE]
+    keep = {title: value for title, value in chosen.items() if value in (classifier.OS, classifier.APP)}
+    if keep:
+        kb.save_topic_labels(keep, classifier.MANUAL_SOURCE)
+    if remove:
+        kb.delete_topic_labels(remove)
+    st.success(f"Saved {len(keep)} label(s)" + (f" and removed {len(remove)}" if remove else "") + ".")
+    st.rerun()
+
+
 def _classifier_section(data: state.Data) -> None:
     with st.container(border=True):
-        theme.title("OS / application classification")
+        theme.title("OS / application classification",
+                    "Who fixes each finding: the operating system team or the application team.")
         if data.vulns.empty:
             st.caption("Load a vulnerability report first.")
             return
-        unmatched = data.vulns.loc[data.vulns["Topic Rule"] == classifier.UNMATCHED_RULE, "Title"]
-        untitled = unmatched.isna() | (unmatched.astype("string").str.strip() == "")
-        unmatched = unmatched[~untitled]   # a report row without a title cannot be classified (or sorted)
-        titles = sorted(map(str, unmatched.unique()))
-        st.write(f"Rules classify {1 - (len(unmatched) + int(untitled.sum())) / len(data.vulns):.2%} of open findings. "
-                 f"**{len(titles)}** unique titles ({len(unmatched):,} findings) match no rule and default to "
-                 "application issues.")
-        if untitled.any():
-            st.caption(f"{int(untitled.sum()):,} finding(s) have no title in the report. They count as application "
-                       "issues and are left out of the model classification.")
-        if titles:
-            with st.expander("Unmatched titles"):
-                st.dataframe(unmatched.value_counts().rename_axis("Title").reset_index(name="Findings"), hide_index=True)
-            if st.button("Classify them with the model", key="set_classify", disabled=not base_agent.is_configured(),
-                         icon=":material/auto_awesome:"):
+        vulns = data.vulns
+        titled = vulns["Title"].notna() & (vulns["Title"].astype("string").str.strip() != "")
+        untitled = int((~titled).sum())
+        vulns = vulns[titled]
+        by_level = vulns.groupby("Topic Confidence").agg(findings=("Title", "size"), titles=("Title", "nunique"))
+
+        def level(name: str) -> tuple[int, int]:
+            return (int(by_level.loc[name, "findings"]), int(by_level.loc[name, "titles"])) if name in by_level.index else (0, 0)
+
+        high, medium, low = level(classifier.HIGH), level(classifier.MEDIUM), level(classifier.LOW)
+        theme.kpis([
+            {"label": "High confidence", "value": theme.percent(high[0], len(vulns)), "tone": "primary",
+             "sub": f"{high[0]:,} findings · {high[1]:,} titles", "progress": high[0] / len(vulns)},
+            {"label": "Medium confidence", "value": theme.number(medium[0]),
+             "sub": f"{medium[1]:,} titles: a rule matched, nothing in the scan result confirms it"},
+            {"label": "To review", "value": theme.number(low[0]), "tone": "alert" if low[0] else "",
+             "sub": f"{low[1]:,} titles: no rule matched, or the scan result disagrees with the rule"},
+            {"label": "Labelled by a person or the model", "value": theme.number(len(KnowledgeBase().topic_labels())),
+             "sub": "titles with a stored label"},
+        ])
+        st.caption("A label you set here wins. Otherwise the title rules decide and the scan result checks them: a "
+                   "table of OS packages or a Windows update points to the OS team, a file under an application "
+                   "folder to the application team.")
+        if untitled:
+            st.caption(f"{untitled:,} finding(s) have no title in the report. They count as application issues and "
+                       "cannot be labelled.")
+
+        review = _title_table(vulns, vulns["Topic Confidence"] == classifier.LOW)
+        if review.empty:
+            st.success("Nothing to review: every title is placed by a rule, by the scan result or by a label.")
+        else:
+            st.markdown(f"**To review ({len(review)} titles).** Set the owner yourself, or ask the model for a "
+                        "second opinion. A model label counts as Medium confidence; yours counts as High.")
+            chosen = _label_editor(review, "set_review_editor", removable=False)
+            save, ask, _ = st.columns([1.2, 1.8, 3])
+            if save.button("Save my labels", type="primary", key="set_review_save", disabled=not chosen,
+                           width="stretch"):
+                _save_labels(chosen)
+            if ask.button(f"Ask the model about these {len(review)}", key="set_classify", width="stretch",
+                          disabled=not base_agent.is_configured(), icon=":material/auto_awesome:"):
+                titles = [str(title) for title in review["Title"]]
+                hints = {str(row["Title"]): f"{row['Scan result says']}; the rule '{row['Decided by']}' says {row['Owner']}"
+                         if row["Scan result says"] else "" for _, row in review.iterrows()}
                 try:
-                    with st.spinner(f"Labelling {len(titles)} titles…"):
-                        labels, details = TopicClassifierAgent().classify(titles)
+                    with st.spinner(f"Asking the model about {len(titles)} titles…"):
+                        labels, details = TopicClassifierAgent().classify(titles, hints)
                     KnowledgeBase().save_topic_labels(labels, f"model:{details.get('model', '')}")
-                    st.success(f"Labelled {len(labels)} titles. They now show as 'AI / manual label'.")
+                    st.success(f"The model labelled {len(labels)} titles. Check them under 'Stored labels' below.")
                     st.rerun()
                 except AgentError as error:
                     st.error(str(error))
-        st.caption("Rules live in tools/classifier.py; the golden set in evals/golden_set.jsonl checks them.")
+            if not base_agent.is_configured():
+                st.caption("No model endpoint is configured, so only manual labels are available.")
+
+        labelled = _title_table(vulns, vulns["Topic Rule"] == classifier.LABEL_RULE)
+        with st.expander(f"Stored labels in this report ({len(labelled)})"):
+            if labelled.empty:
+                st.caption("No title in this report has a stored label.")
+            else:
+                sources = KnowledgeBase().topic_label_sources()
+                labelled.insert(5, "Set by", labelled["Title"].map(
+                    lambda title: "A person" if str(sources.get(title, "")).startswith(classifier.MANUAL_SOURCE)
+                    else str(sources.get(title, "")).replace("model:", "Model ")))
+                changed = _label_editor(labelled, "set_labels_editor", removable=True)
+                if st.button("Save changes", key="set_labels_save", disabled=not changed):
+                    _save_labels(changed)
+        st.caption("For titles that come back every month (Microsoft Office updates, for example) add a rule under "
+                   "classification.custom_rules in config.yaml instead of labelling each one. Built-in rules: "
+                   "tools/classifier.py, checked by evals/golden_set.jsonl.")
 
 
 def _policy_section() -> None:
