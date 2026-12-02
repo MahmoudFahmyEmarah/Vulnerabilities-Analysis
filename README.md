@@ -135,6 +135,22 @@ confirms; **Medium** for a rule with nothing to confirm it, or a model label; **
 scan result gives no hint, or when the scan result contradicts the rule. Low-confidence titles are listed on the
 Settings page to label by hand or to send to the model. For titles that return every month, add a custom rule.
 
+### Exploring the data: filter by any column
+
+The **Explore data** page filters any of the three reports the way a spreadsheet filter does, across the whole
+report at once:
+
+- pick a report, then the columns to filter by;
+- for each column choose one or several values (each value shows how many rows hold it), or switch the condition
+  to *is none of*, *contains* or *does not contain*; measures and dates take a range;
+- rows must match every column, and within a column any picked value counts. The values offered for a column
+  follow the other columns' filters;
+- **Rows** shows the result with the columns you choose and downloads it as CSV or Excel; **Count by** counts the
+  result by one or two columns.
+
+The sidebar scope and the user's own application groups apply first. Names of people are left out of the
+downloads, as in Export to Excel. The filter rules are in `tools/explore.py`.
+
 ### Finding a server
 
 The Vulnerabilities, MBSS and CS Controls pages have a *Server* search box. A complete address finds that server

@@ -10,8 +10,8 @@ import settings
 from agents import gateway
 from tools import auth
 from ui import account, state, theme
-from ui.views import (cs_controls, email_report, login, mbss, overview, remote, schedule, settings_page, trends, users,
-                      vulnerabilities)
+from ui.views import (cs_controls, email_report, explore, login, mbss, overview, remote, schedule, settings_page,
+                      trends, users, vulnerabilities)
 
 st.set_page_config(page_title=settings.load_config()["app"]["title"], page_icon=":material/shield:", layout="wide")
 theme.inject()
@@ -28,6 +28,7 @@ pages = {
                                url_path="vulnerabilities"),
     "mbss": st.Page(mbss.render, title="MBSS", icon=":material/rule:", url_path="mbss"),
     "cs": st.Page(cs_controls.render, title="CS Controls", icon=":material/verified_user:", url_path="cs-controls"),
+    "explore": st.Page(explore.render, title="Explore data", icon=":material/filter_alt:", url_path="explore"),
     "trends": st.Page(trends.render, title="Trends", icon=":material/trending_up:", url_path="trends"),
     "schedule": st.Page(schedule.render, title="Fix Schedule", icon=":material/event:", url_path="schedule"),
     "remote": st.Page(remote.render, title="Run on servers", icon=":material/terminal:", url_path="run"),
