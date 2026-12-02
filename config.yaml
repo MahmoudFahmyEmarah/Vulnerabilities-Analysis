@@ -31,6 +31,9 @@ llm:
   max_tokens: 8000
   reasoning_effort: ""   # low / medium / high for reasoning models (gpt-oss); blank = the server's default
   timeout_seconds: 180
+  # A CA certificate file (.pem / .crt) trusted for every endpoint, for an organisation's internal CA.
+  # The LLM_CA_BUNDLE variable overrides it. The operating system's trusted certificates are always used too.
+  ca_bundle: ""
   json_mode: true      # ask for response_format=json_object; falls back automatically if unsupported
   max_retries: 1       # extra attempts when the answer is not valid JSON
 

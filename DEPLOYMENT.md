@@ -105,6 +105,8 @@ On another machine these go in `.env`; on CML they go in the application's envir
 | `LLM_BASE_URL` | optional | One more OpenAI-compatible endpoint, tried after those on the Settings page, e.g. `http://llm-host:8000/v1` |
 | `LLM_MODEL` | optional | For `LLM_BASE_URL`: blank means the endpoint's model (gpt-oss-120b is preferred) |
 | `LLM_API_KEY` | only if `LLM_BASE_URL` needs one | |
+| `LLM_CA_BUNDLE` | endpoints behind an internal certificate authority | Path of a CA certificate file (.pem / .crt) on the machine the app runs on. Trusted for every endpoint, including `LLM_BASE_URL`. Same as `llm.ca_bundle` in `config.yaml` |
+| `LLM_VERIFY_TLS` | optional | `false` switches the certificate check off for the `LLM_BASE_URL` endpoint only. A temporary workaround; prefer `LLM_CA_BUNDLE` |
 | `LITELLM_API_KEY` (or any name) | endpoints that read their key from a variable | The LiteLLM endpoints read it; set it in `.env` locally and in the application's environment variables on CML |
 | `SMTP_HOST`, `SMTP_PORT` (587), `SMTP_STARTTLS` (true), `SMTP_SSL` (false), `SMTP_USERNAME`, `SMTP_PASSWORD`, `SMTP_FROM` | sending from Email report | Without them the page still offers the `.eml` download |
 | `DATA_DIR` | optional | Reads reports from another folder instead of `latest_Data/` |
@@ -155,7 +157,7 @@ The endpoints are listed, in the order they are tried, on **Settings → Model e
 | API key from variable | Optional; the name of a variable in `.env` or the environment that holds the key, e.g. `LITELLM_API_KEY`. Keeps the key out of the endpoints file and the CML zip |
 | Max tokens | The answer budget for this endpoint; 0 uses `llm.max_tokens` |
 | On | Off keeps the endpoint in the list without calling it |
-| Check the TLS certificate / CA bundle file | Give the corporate CA bundle for internal certificates; switching the check off is a temporary workaround |
+| Check the TLS certificate / CA bundle file | Certificates are checked against the operating system's trusted certificates, the public ones, this file, and `LLM_CA_BUNDLE`. Give the internal CA's file here (or once for all endpoints in `LLM_CA_BUNDLE`); switching the check off is a temporary workaround |
 | Use the system proxy | Off (the default): `HTTP(S)_PROXY` is ignored, as internal hosts need |
 | Separate system message | Off (the default): the instructions go at the top of the user message, which every deployment accepts |
 | Position | The order in the failover chain |
@@ -211,4 +213,5 @@ Python with the libraries installed, the three reports and a first admin account
 | An admin forgot their password, or an account is locked after wrong passwords | A lock lasts `auth.lockout_minutes` (15) | Another admin sets a new password on the Users page (this also lifts the lock), or run `python -m tools.auth password <name>` in a terminal |
 | The Applications filter has no AI platform names or *All AI platforms*, and Overview says the AI Platforms Inventory is missing | `reference/AI Platforms Inventory -V2.0.xlsx` is not in the project. Projects created from Git never have it: `*.xlsx` files are not in Git | Upload it on **Settings → Reference files**, or copy it into `reference/`; the CML zip includes it |
 | *Test selected* says *could not connect … getaddrinfo failed* | The machine cannot resolve the endpoint's host name (not on the corporate network or DNS) | Run the app where the internal names resolve (CML), or check the URL |
-| *Test selected* says *certificate verify failed* | The endpoint uses an internal certificate authority | Give the CA bundle file for that endpoint; switch the certificate check off only as a temporary workaround |
+| *Test selected* shows a red result saying the server's certificate is signed by an authority the machine does not trust (*certificate verify failed: self signed certificate in certificate chain*) | The endpoint uses your organisation's internal certificate authority, and its root certificate is not among the certificates the app's machine trusts. The message names who issued the certificate | Copy that authority's root certificate (.pem / .crt) to the machine, then set `LLM_CA_BUNDLE` to its path (covers every endpoint), or give it as *CA bundle file* for one endpoint. Temporary workaround: switch *Check the TLS certificate* off for the endpoint, or set `LLM_VERIFY_TLS=false` for the `LLM_BASE_URL` endpoint |
+| On CML the *Model endpoints* table shows only `LLM_BASE_URL`, not the endpoints set up elsewhere | Endpoints added on the Settings page are saved in `reference/llm_endpoints.json` on that machine. The file is not in Git and does not travel with the code | Upload `reference/llm_endpoints.json` to the same folder in the CML project, or add the endpoints on the Settings page there. Endpoints that read their key from a variable need that variable (for example `LITELLM_API_KEY`) in the application's environment variables |

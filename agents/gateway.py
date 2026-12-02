@@ -14,6 +14,11 @@ Rules: the HTTP status is checked before the body is parsed; a timeout, a refuse
 400/422 retries once without the optional parameters (response_format, reasoning_effort); an answer
 cut off by the token budget is retried once with twice the budget. Internal hosts are called without
 the inherited HTTP(S)_PROXY unless the endpoint says otherwise.
+
+Certificates: an https endpoint is checked against the operating system's trusted certificates, the
+bundled public ones, the endpoint's own CA bundle, and a CA bundle shared by every endpoint
+(LLM_CA_BUNDLE, or llm.ca_bundle in config.yaml). An organisation's internal CA therefore works as
+soon as it is trusted by the server the app runs on, or named in one of those two settings.
 """
 from __future__ import annotations
 
@@ -27,6 +32,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 import httpx
 
@@ -144,7 +150,8 @@ def environment_endpoint() -> Endpoint | None:
     if not config.base_url:
         return None
     key = config.api_key if config.api_key not in ("", "not-needed") else ""
-    return Endpoint(name="LLM_BASE_URL", url=config.base_url, model=config.model, api_key=key,
+    verify = env_value("LLM_VERIFY_TLS").lower() not in ("false", "0", "no", "off")
+    return Endpoint(name="LLM_BASE_URL", url=config.base_url, model=config.model, api_key=key, verify_tls=verify,
                     use_proxy=True, system_role=True, id="environment", source=ENV_SOURCE)
 
 
@@ -159,12 +166,43 @@ def active_endpoints() -> list[Endpoint]:
 
 
 # --------------------------------------------------------------- transport ----
+def shared_ca_bundle() -> str:
+    """A CA bundle file for every endpoint: LLM_CA_BUNDLE (.env or environment), else llm.ca_bundle."""
+    return env_value("LLM_CA_BUNDLE") or str(settings.load_config().get("llm", {}).get("ca_bundle") or "").strip()
+
+
+def _verify(endpoint: Endpoint) -> Any:
+    """What httpx checks the server's certificate against (False = no check).
+
+    With the check on: the operating system's trusted certificates (where an organisation's own CA is
+    usually installed), the public ones bundled with Python, and any CA bundle given for the endpoint
+    or shared by all of them. A named bundle that is missing is an error, not silently skipped.
+    """
+    own, shared = endpoint.ca_bundle.strip(), shared_ca_bundle()
+    if not endpoint.verify_tls and not own:
+        return False
+    context = ssl.create_default_context()
+    try:
+        import certifi
+
+        context.load_verify_locations(cafile=certifi.where())
+    except Exception:  # noqa: BLE001 - the operating system's store is enough on its own
+        pass
+    for label, path in (("The endpoint's CA bundle", own), ("LLM_CA_BUNDLE / llm.ca_bundle", shared)):
+        if not path:
+            continue
+        if not os.path.isfile(path):
+            raise EndpointError(f"{label} names {path}, which does not exist where the app runs", "infrastructure")
+        try:
+            context.load_verify_locations(cafile=path)
+        except (ssl.SSLError, OSError) as error:
+            raise EndpointError(f"{label} ({path}) is not a readable PEM certificate file: {error}",
+                                "infrastructure") from error
+    return context
+
+
 def _client(endpoint: Endpoint, timeout: float) -> httpx.Client:
-    if endpoint.ca_bundle.strip():
-        verify: Any = ssl.create_default_context(cafile=endpoint.ca_bundle.strip())
-    else:
-        verify = bool(endpoint.verify_tls)
-    return httpx.Client(trust_env=endpoint.use_proxy, verify=verify,
+    return httpx.Client(trust_env=endpoint.use_proxy, verify=_verify(endpoint),
                         timeout=httpx.Timeout(timeout, connect=min(15.0, timeout)))
 
 
@@ -246,8 +284,6 @@ def post(endpoint: Endpoint, messages: list[dict[str, str]], *, max_tokens: int,
         raise EndpointError(f"no answer within {int(timeout)} s", "timeout") from error
     except (httpx.TransportError, ssl.SSLError, OSError) as error:
         reason = str(error) or error.__class__.__name__
-        if "CERTIFICATE_VERIFY_FAILED" in reason or "certificate" in reason.lower():
-            reason += " (set a CA bundle for this endpoint, or untick 'Check the TLS certificate')"
         raise EndpointError(f"could not connect: {reason}", "infrastructure") from error
     snippet = re.sub(r"\s+", " ", response.text[:200])
     if response.status_code in (408, 429) or response.status_code >= 500:
@@ -316,20 +352,103 @@ class Health:
     ok: bool
     seconds: float
     answer: str = ""
-    error: str = ""
+    error: str = ""      # the technical reason, as reported
+    problem: str = ""    # what happened, in plain words
+    fix: str = ""        # what to do about it
+
+
+def certificate_issuer(url: str, timeout: float = 5) -> str:
+    """Who issued the server's certificate ("CN=..., O=..."), read without checking it. "" if unknown."""
+    try:
+        from cryptography import x509
+
+        parts = urlsplit(url)
+        pem = ssl.get_server_certificate((parts.hostname, parts.port or 443), timeout=timeout)
+        return x509.load_pem_x509_certificate(pem.encode()).issuer.rfc4514_string()
+    except Exception:  # noqa: BLE001 - only a hint for the message
+        return ""
+
+
+def explain(error: str, endpoint: Endpoint, status: int | None = None) -> tuple[str, str]:
+    """Turn a failed test into (what happened, what to do), for people who do not read stack traces."""
+    text = error.lower()
+    managed_here = endpoint.source == SETTINGS_SOURCE
+    where = "this endpoint's settings below" if managed_here else "the LLM_BASE_URL / LLM_MODEL / LLM_API_KEY variables"
+    if "does not exist where the app runs" in text or "not a readable pem" in text:
+        return ("The CA bundle file named for this endpoint cannot be used.",
+                "Upload the certificate file to the server the app runs on and correct the path.")
+    if "certificate" in text and ("hostname" in text or "doesn't match" in text or "ip address mismatch" in text):
+        return ("The server's certificate was issued for a different host name than the one in the URL.",
+                f"Use the host name the certificate was issued for in the URL ({where}).")
+    if "certificate" in text or "ssl" in text and "verify" in text:
+        issuer = certificate_issuer(endpoint.chat_url())
+        problem = ("The server's certificate is signed by a certificate authority that the machine running this "
+                   "app does not trust" + (f" (issued by: {issuer})." if issuer else "."))
+        fix = ("Get that authority's root certificate as a .pem or .crt file onto this machine, then name it in "
+               + ("'CA bundle file' for this endpoint, or in " if managed_here else "")
+               + "the LLM_CA_BUNDLE variable (or llm.ca_bundle in config.yaml), which covers every endpoint. "
+               "Temporary workaround: " + ("switch off 'Check the TLS certificate' for this endpoint."
+                                           if managed_here else "set the variable LLM_VERIFY_TLS=false."))
+        return problem, fix
+    if any(word in text for word in ("name or service not known", "getaddrinfo", "nodename nor servname",
+                                     "name resolution", "no address associated")):
+        return ("The host name in the URL could not be found (DNS) from the machine running this app.",
+                f"Check the URL for typing mistakes in {where}, and that this machine can resolve internal names.")
+    if "refused" in text or "10061" in text:
+        return ("The server refused the connection: nothing is listening on that address and port.",
+                "Check the port in the URL and that the model service is running.")
+    if "proxy" in text:
+        return ("The request went through a proxy that did not let it pass.",
+                "Internal endpoints usually need 'Use the system proxy' off; external ones need it on.")
+    if "no answer within" in text or "timed out" in text or "timeout" in text:
+        return ("No answer arrived in time: the machine running this app cannot reach the server, or the model is "
+                "still loading.", "Check the network path and firewall from this machine to the endpoint, then test again.")
+    if status in (401, 403) or "http 401" in text or "http 403" in text:
+        missing = endpoint.api_key_env and not endpoint.api_key and not env_value(endpoint.api_key_env)
+        if missing:
+            return (f"The server rejected the request, and the variable {endpoint.api_key_env} that should hold the "
+                    "API key is not set where the app runs.",
+                    f"Set {endpoint.api_key_env} in .env, or on CML in the application's environment variables, "
+                    "and restart the application.")
+        return ("The server rejected the API key (or wants one and got none).",
+                f"Check the API key in {where}.")
+    if status == 404 or "http 404" in text:
+        return ("The server answered, but nothing exists at this URL path.",
+                "Check the URL and the style: OpenAI style ends in /v1/chat/completions, Command A in /command/chat.")
+    if (status in (400, 422) or "http 400" in text or "http 422" in text) and "model" in text:
+        return ("The server does not know the model name that was sent.",
+                f"Correct the model name in {where}; it must match a model the server lists.")
+    if status == 429 or "http 429" in text:
+        return ("The server is rate-limiting requests.", "Wait a moment and test again, or raise the limit for this key.")
+    if (status or 0) >= 500 or "http 5" in text:
+        return ("The server reported an internal error.", "Check the model service's own logs; the app's settings are fine.")
+    if "not with endpoint_ok" in text:
+        return ("The endpoint is reachable and answered, so the address and key work, but the model did not follow "
+                "the simple test instruction.", "Check that the right model name is sent, then test again.")
+    if "no text" in text or "choices" in text or "generated_text" in text or "not json" in text:
+        return ("The server answered in a format this endpoint's style does not expect.",
+                "Switch the style between OpenAI-compatible and Command A, or correct the URL path.")
+    return ("The test request failed.", f"See the technical detail, then check {where}.")
 
 
 def probe(endpoint: Endpoint, timeout: float = 60, max_tokens: int = 1024) -> Health:
     """Send a tiny prompt (no project data) and check the answer."""
     started = time.perf_counter()
+
+    def failed(error: str, status: int | None = None) -> Health:
+        problem, fix = explain(error, endpoint, status)
+        return Health(endpoint.label, False, round(time.perf_counter() - started, 1), "", error, problem, fix)
+
     try:
         reply = post(endpoint, [{"role": "user", "content": PROBE}], max_tokens=max_tokens, temperature=0.0,
                      timeout=timeout)
-        seconds = round(time.perf_counter() - started, 1)
-        return Health(endpoint.label, "ENDPOINT_OK" in reply.text.upper(), seconds, reply.text[:120],
-                      "" if "ENDPOINT_OK" in reply.text.upper() else "it answered, but not with ENDPOINT_OK")
     except EndpointError as error:
-        return Health(endpoint.label, False, round(time.perf_counter() - started, 1), "", str(error))
+        return failed(str(error), error.status)
+    if "ENDPOINT_OK" not in reply.text.upper():
+        health = failed("it answered, but not with ENDPOINT_OK")
+        health.answer = reply.text[:120]
+        return health
+    return Health(endpoint.label, True, round(time.perf_counter() - started, 1), reply.text[:120])
 
 
 def probe_all(endpoints: list[Endpoint], timeout: float = 60) -> list[Health]:
