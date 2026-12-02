@@ -77,7 +77,7 @@ Without an endpoint everything except the AI buttons works, and the Fix Schedule
 No Dockerfile is needed; CML runs the app in one of its ML Runtimes.
 
 1. Create a CML project from this repository (or upload the folder). Use a **Python 3.11+** runtime.
-2. Open a session and install the libraries once: `pip install -r requirements.txt`
+2. Open a session and install the libraries once into the project's own environment: `python -m venv .venv`, then `.venv/bin/pip install -r requirements.txt` (`cml_app.py` uses `.venv` when it exists, and the CML runtime's own packages stay untouched)
 3. Copy the report files into `latest_Data/` in the project (or upload them later on the Settings page).
 4. **Applications → New Application**
    - Script: `cml_app.py`
