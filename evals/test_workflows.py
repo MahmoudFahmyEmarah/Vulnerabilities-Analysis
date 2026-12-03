@@ -12,6 +12,7 @@ from agents.classifier import TopicClassifierAgent
 from evals import mock_llm
 from guardrails import input_checks, output_checks
 from memory.knowledge_base import KnowledgeBase
+from tools import grouping
 from tools.environment import DEV, PROD
 from tools.saudi_calendar import SaudiCalendar
 from workflows import recommend, schedule
@@ -137,6 +138,20 @@ def test_classifier_agent_labels_titles():
               "Starlette Framework Authentication Bypass Vulnerability"]
     labels, _ = TopicClassifierAgent().classify(titles)
     assert labels == {titles[0]: "OS Issue", titles[1]: "Application Issue"}
+
+
+def test_a_fix_group_gets_one_recommendation_that_is_reused(kb):
+    rows = pd.DataFrame([{**FINDING, "Device Name": server, "Title": title, "Ageing in Days": 10, "SLA Status": "Breached"}
+                         for server in ("10.0.0.1", "10.0.0.2")
+                         for title in ("Red Hat Update for kernel (RHSA-2026:1001)",
+                                       "Red Hat Update for kernel security (RHSA-2026:2002)")])
+    question = grouping.group_finding("Nifi_N", "Linux kernel updates", "kernel", rows)
+    fields = input_checks.finding_for_model(recommend.VULNERABILITY, question, settings.load_policies())
+    assert fields["title"] == "Linux kernel updates · Nifi_N" and "RHSA-2026:2002" in fields["description"]
+    assert "Someone Important" not in str(fields) and "10.0.0." not in str(fields)   # no staff name, no address
+    first = recommend.get_recommendation(recommend.VULNERABILITY, question, kb=kb)
+    again = recommend.get_recommendation(recommend.VULNERABILITY, question, kb=kb)
+    assert first["source"] == "model" and again["source"] == "knowledge base" and again["id"] == first["id"]
 
 
 # ---- schedule workflow --------------------------------------------------------------

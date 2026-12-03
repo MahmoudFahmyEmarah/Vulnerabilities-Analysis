@@ -10,8 +10,8 @@ import settings
 from agents import gateway
 from tools import auth
 from ui import account, state, theme
-from ui.views import (cs_controls, email_report, explore, login, mbss, overview, remote, schedule, settings_page,
-                      trends, users, vulnerabilities)
+from ui.views import (application, cs_controls, email_report, explore, login, mbss, overview, remote, schedule,
+                      settings_page, trends, users, vulnerabilities)
 
 st.set_page_config(page_title=settings.load_config()["app"]["title"], page_icon=":material/shield:", layout="wide")
 theme.inject()
@@ -24,6 +24,8 @@ if user is None:   # nothing is loaded or shown before sign-in
 
 pages = {
     "overview": st.Page(overview.render, title="Overview", icon=":material/dashboard:", url_path="overview", default=True),
+    "application": st.Page(application.render, title="Application view", icon=":material/dns:",
+                           url_path="application"),
     "vulnerabilities": st.Page(vulnerabilities.render, title="Vulnerabilities", icon=":material/bug_report:",
                                url_path="vulnerabilities"),
     "mbss": st.Page(mbss.render, title="MBSS", icon=":material/rule:", url_path="mbss"),

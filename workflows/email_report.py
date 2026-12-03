@@ -3,10 +3,17 @@
 Pure functions, no Streamlit. The page (ui/views/email_report.py) picks the applications, filters the
 frames to them and calls ``build_message``; ``send`` hands the message to the SMTP relay.
 
-What leaves the app in the email body: counts, finding titles and control names. No server address,
-host name or staff name is written in the body (the staff-name columns of policies.yaml
-``llm_input.never_send`` are dropped before anything is read). The attached workbook is the same file
-as the Overview page's Excel export, which also leaves staff names out by default.
+What leaves the app in the email body: counts, finding titles and control names. Staff names never
+do (the staff-name columns of policies.yaml ``llm_input.never_send`` are dropped before anything is
+read). Server addresses and host names are written only when the sender switches on the per-server
+breakdown of one application (``application_analysis(servers=True)``); it is off unless asked for.
+The attached workbook is the same file as the Overview page's Excel export, which also leaves staff
+names out by default.
+
+For one application the email can also carry its analysis (``application_analysis``: findings by the
+kind of fix, MBSS checks by control family, CS gaps, and what is open on each server) and its fix
+schedule (``schedule_section``: the approved schedule, or the recommended windows when nobody has
+approved one).
 
 SMTP settings come from .env or the process environment (for example the CML Application's
 environment variables). A value set in .env wins; a blank one falls back to the environment.
@@ -30,9 +37,10 @@ import pandas as pd
 from dotenv import dotenv_values
 
 import settings
-from tools import classifier, environment as env
+from tools import classifier, environment as env, grouping
 from tools.data_loader import CS_CONTROLS
 from workflows import export
+from workflows import schedule as schedule_workflow
 
 XLSX = ("application", "vnd.openxmlformats-officedocument.spreadsheetml.sheet")
 SEVERITY_RANK = {name: index for index, name in enumerate(export.SEVERITIES)}
@@ -99,8 +107,8 @@ def smtp_settings() -> SmtpSettings:
 
 def email_config() -> dict[str, Any]:
     defaults = {"subject": "Security posture: {scope} ({date})", "allowed_recipient_domains": [],
-                "max_applications_detailed": 15, "attach_workbook": True, "max_attachment_mb": 20,
-                "timeout_seconds": 30}
+                "max_applications_detailed": 15, "max_servers_listed": 60, "attach_workbook": True,
+                "max_attachment_mb": 20, "timeout_seconds": 30}
     return {**defaults, **(settings.load_config().get("email") or {})}
 
 
@@ -241,6 +249,81 @@ def insights(vulns: pd.DataFrame, mbss: pd.DataFrame, cs: pd.DataFrame, devices:
             "details": details, "more": max(0, len(summary) - len(details))}
 
 
+# ------------------------------------------------- one application in detail ----
+FIX = "What closes it"
+
+
+def application_analysis(application: str, vulns: pd.DataFrame, mbss: pd.DataFrame, cs: pd.DataFrame,
+                         devices: pd.DataFrame, *, hostnames: dict[str, str] | None = None,
+                         staff_columns: Iterable[str] = export.STAFF_COLUMNS, kinds: bool = True,
+                         servers: bool = False, max_servers: int = 60, max_groups: int = 15) -> dict[str, Any]:
+    """What the email says about one application beyond the numbers (frames already filtered to it).
+
+    kinds   - findings grouped by the kind of fix, failed MBSS checks by control family, CS gaps:
+              counts and what closes each. No server is named.
+    servers - one row per server with what is open on it in each check. This writes server addresses
+              and host names in the email body, so it is only built when asked for.
+    """
+    staff_columns = list(staff_columns)
+    vulns, mbss, cs, devices = (_without_staff(frame, staff_columns) for frame in (vulns, mbss, cs, devices))
+    vulns, mbss = grouping.with_groups(vulns), grouping.with_families(mbss)
+    out: dict[str, Any] = {"application": application, "vulnerabilities": pd.DataFrame(), "mbss": pd.DataFrame(),
+                           "cs": pd.DataFrame(), "servers": None, "more_servers": 0, "more_groups": 0}
+    if kinds:
+        groups = grouping.vulnerability_groups(vulns)
+        if not groups.empty:
+            groups[FIX] = [grouping.fix_text(key, label)
+                           for key, label in zip(groups[grouping.GROUP_KEY], groups["Group"])]
+            out["more_groups"] = max(0, len(groups) - max_groups)
+            out["vulnerabilities"] = groups.head(max_groups).rename(columns={"Group": "Kind of finding"})[
+                ["Kind of finding", "Findings", "Servers", "Worst severity", "Past SLA", "Restart", FIX]]
+        families = grouping.mbss_groups(mbss)
+        if not families.empty:
+            families[FIX] = families["Group"].map(grouping.family_fix)
+            out["mbss"] = families.rename(columns={"Group": "Control family"})[
+                ["Control family", "Failed checks", "Controls", "Servers", "Worst criticality", FIX]]
+        controls = grouping.cs_groups(cs)
+        if not controls.empty:
+            out["cs"] = controls.rename(columns={"Fix": FIX})[["Control", "Servers", FIX]]
+    if servers:
+        table = grouping.server_table(vulns, mbss, cs, devices, hostnames)
+        if not table.empty:
+            out["more_servers"] = max(0, len(table) - max_servers)
+            out["servers"] = table.head(max_servers)[
+                ["Server", "Host name", "Environment", "Vulnerabilities", "Past SLA", "Kinds of findings",
+                 "MBSS failed", "MBSS families", "CS controls missing", "Restart"]]
+    return out
+
+
+def schedule_section(plan: dict[str, Any] | None, context: dict[str, Any], policies: dict[str, Any], *,
+                     approved_by: str = "", approved_at: datetime | None = None,
+                     servers: bool = False) -> dict[str, Any] | None:
+    """The fix schedule of one application for the email, or None when nothing is pending.
+
+    With ``approved_by`` it is the schedule somebody approved on the Fix Schedule page. Without it the
+    same waves are a recommendation, and the email says so. ``servers`` adds the server list of every
+    wave (addresses in the body, as for application_analysis).
+    """
+    if not plan or not plan.get("waves"):
+        return None
+    table = schedule_workflow.wave_table(plan)
+    waves = table.assign(Starts=table["Starts"].map(lambda value: f"{value:%a %d %b %H:%M}"),
+                         Ends=table["Ends"].map(lambda value: f"{value:%a %d %b %H:%M}"))[
+        ["Wave", "Environment", "Starts", "Ends", "Servers", "Estimated hours", "Downtime", "Work"]]
+    if approved_by:
+        when = f" on {approved_at:%d %b %Y %H:%M}" if approved_at else ""
+        title, status = "Fix schedule (approved)", f"Approved by {approved_by}{when}. Times are in Riyadh time."
+    else:
+        title = "Recommended fix and restart windows (not yet approved)"
+        status = ("Nobody has approved a schedule for this application yet. These windows are the dashboard's "
+                  "recommendation, built from the work on each server and the change calendar. Times are in "
+                  "Riyadh time. Reply to agree or to propose other windows.")
+    return {"approved": bool(approved_by), "title": title, "status": status, "waves": waves,
+            "summary": plan.get("summary", ""), "risks": list(plan.get("risks", [])),
+            "advice": schedule_workflow.environment_advice(context, policies),
+            "server_lists": [(wave["name"], ", ".join(wave["servers"])) for wave in plan["waves"]] if servers else []}
+
+
 # -------------------------------------------------------------------- render ----
 def _esc(value: Any) -> str:
     return html.escape("" if value is None else str(value))
@@ -279,8 +362,55 @@ def _heading(text: str, size: int = 16) -> str:
     return f'<h2 style="{_FONT}color:{_PURPLE};font-size:{size}px;margin:18px 0 6px">{_esc(text)}</h2>'
 
 
+def _sub(text: str) -> str:
+    return f'<div style="font-size:13px;font-weight:600;margin-top:6px">{_esc(text)}</div>'
+
+
+def _list(items: Iterable[str]) -> str:
+    rows = "".join(f'<li style="margin:2px 0">{_esc(item)}</li>' for item in items)
+    return f'<ul style="font-size:13px;margin:4px 0 10px;padding-left:20px">{rows}</ul>' if rows else ""
+
+
+def _analysis_html(analysis: dict[str, Any]) -> list[str]:
+    parts = []
+    tables = (("Vulnerabilities by kind of fix", analysis["vulnerabilities"]),
+              ("Failed MBSS checks by control family", analysis["mbss"]),
+              ("CS controls with gaps", analysis["cs"]))
+    if any(not frame.empty for _, frame in tables):
+        parts.append(_heading(f"{analysis['application']}: findings by kind", 16))
+        parts.append(f'<p style="font-size:12px;color:{_MUTED};margin:0 0 6px">Findings that one fix closes are '
+                     'counted as one kind, so each row is one piece of work.</p>')
+    for index, (label, frame) in enumerate(tables):
+        if not frame.empty:
+            parts += [_sub(label), _html_table(frame, wide=FIX)]
+        if index == 0 and analysis["more_groups"]:
+            parts.append(f'<p style="font-size:12px;color:{_MUTED};margin:-8px 0 12px">{analysis["more_groups"]:,} '
+                         'smaller kind(s) of vulnerability are in the workbook.</p>')
+    servers = analysis.get("servers")
+    if servers is not None and not servers.empty:
+        parts += [_heading(f"{analysis['application']}: server by server", 16), _html_table(servers)]
+        if analysis["more_servers"]:
+            parts.append(f'<p style="font-size:12px;color:{_MUTED}">{analysis["more_servers"]:,} more server(s) '
+                         'are in the workbook.</p>')
+    return parts
+
+
+def _schedule_html(schedule: dict[str, Any]) -> list[str]:
+    colour = _PURPLE if schedule["approved"] else _RED
+    parts = [_heading(schedule["title"], 16),
+             f'<p style="font-size:13px;margin:0 0 6px;border-left:3px solid {colour};padding-left:8px">'
+             f'{_esc(schedule["status"])}</p>', _html_table(schedule["waves"], wide="Work")]
+    if schedule["summary"]:
+        parts.append(f'<p style="font-size:13px;margin:4px 0"><b>{_esc(schedule["summary"])}</b></p>')
+    parts.append(_list(schedule["advice"] + schedule["risks"]))
+    for name, listed in schedule["server_lists"]:
+        parts.append(f'<p style="font-size:12px;margin:2px 0"><b>{_esc(name)}:</b> {_esc(listed)}</p>')
+    return parts
+
+
 def render_html(info: dict[str, Any], *, scope: str, report_dates: dict[str, str], note: str = "",
-                generated_at: datetime, attachment_line: str = "") -> str:
+                generated_at: datetime, attachment_line: str = "", analysis: dict[str, Any] | None = None,
+                schedule: dict[str, Any] | None = None) -> str:
     """The HTML body (a fragment; the page previews it, the message wraps it in a document)."""
     parts = [f'<div style="{_FONT}color:{_INK};max-width:980px">',
              f'<div style="background:{_PURPLE_DARK};color:#fff;padding:16px 20px;border-radius:10px">'
@@ -304,6 +434,10 @@ def render_html(info: dict[str, Any], *, scope: str, report_dates: dict[str, str
     parts += [_heading("Headline numbers"),
               f'<table cellspacing="0" style="border-collapse:collapse;width:100%;{_FONT}"><tr>{cells}</tr></table>']
 
+    if analysis:
+        parts += _analysis_html(analysis)
+    if schedule:
+        parts += _schedule_html(schedule)
     if not info["applications"].empty:
         parts += [_heading("By application", 16), _html_table(info["applications"])]
     for detail in info["details"]:
@@ -340,13 +474,53 @@ def _text_table(frame: pd.DataFrame) -> str:
     return "\n".join(line.rstrip() for line in lines)
 
 
+def _records(frame: pd.DataFrame, lead: str) -> list[str]:
+    """One line per row: the first column, then 'name value' for the others (long text columns last)."""
+    lines = []
+    for record in frame.to_dict("records"):
+        rest = [f"{name}: {_fmt(value)}" for name, value in record.items() if name != lead and value not in ("", None)]
+        lines.append(f"- {record[lead]} | " + " | ".join(rest))
+    return lines
+
+
+def _analysis_text(analysis: dict[str, Any]) -> list[str]:
+    lines: list[str] = []
+    for label, frame in (("VULNERABILITIES BY KIND OF FIX", analysis["vulnerabilities"]),
+                         ("FAILED MBSS CHECKS BY CONTROL FAMILY", analysis["mbss"]),
+                         ("CS CONTROLS WITH GAPS", analysis["cs"])):
+        if not frame.empty:
+            lines += ["", f"{analysis['application'].upper()}: {label}"] + _records(frame, frame.columns[0])
+        if frame is analysis["vulnerabilities"] and analysis["more_groups"]:
+            lines.append(f"{analysis['more_groups']:,} smaller kind(s) of vulnerability are in the workbook.")
+    servers = analysis.get("servers")
+    if servers is not None and not servers.empty:
+        lines += ["", f"{analysis['application'].upper()}: SERVER BY SERVER"] + _records(servers, "Server")
+        if analysis["more_servers"]:
+            lines.append(f"{analysis['more_servers']:,} more server(s) are in the workbook.")
+    return lines
+
+
+def _schedule_text(schedule: dict[str, Any]) -> list[str]:
+    lines = ["", schedule["title"].upper(), schedule["status"]] + _records(schedule["waves"], "Wave")
+    if schedule["summary"]:
+        lines.append(schedule["summary"])
+    lines += [f"- {item}" for item in schedule["advice"] + schedule["risks"]]
+    lines += [f"{name}: {listed}" for name, listed in schedule["server_lists"]]
+    return lines
+
+
 def render_text(info: dict[str, Any], *, scope: str, report_dates: dict[str, str], note: str = "",
-                generated_at: datetime, attachment_line: str = "") -> str:
+                generated_at: datetime, attachment_line: str = "", analysis: dict[str, Any] | None = None,
+                schedule: dict[str, Any] | None = None) -> str:
     lines = [f"Security posture report: {scope}", f"Generated {generated_at:%d %b %Y %H:%M}", ""]
     if note.strip():
         lines += [note.strip(), ""]
     lines += [f"{label}: {value}" for label, value in report_dates.items()]
     lines += ["", "HEADLINE NUMBERS"] + [f"  {label}: {value:,}" for label, value in info["headline"]]
+    if analysis:
+        lines += _analysis_text(analysis)
+    if schedule:
+        lines += _schedule_text(schedule)
     if not info["applications"].empty:
         lines += ["", "BY APPLICATION", _text_table(info["applications"])]
     for detail in info["details"]:
@@ -377,12 +551,14 @@ def build_message(vulns: pd.DataFrame, mbss: pd.DataFrame, cs: pd.DataFrame, dev
                   attachment_name: str = "security_posture.xlsx", attachment_skipped: str = "",
                   changes: pd.DataFrame | None = None, staff_columns: Iterable[str] = export.STAFF_COLUMNS,
                   max_applications: int = 15, generated_at: datetime | None = None,
-                  draft: bool = False, info: dict[str, Any] | None = None) -> EmailMessage:
+                  draft: bool = False, info: dict[str, Any] | None = None,
+                  analysis: dict[str, Any] | None = None, schedule: dict[str, Any] | None = None) -> EmailMessage:
     """The email for the frames given (already filtered to the chosen applications).
 
     ``attachment`` is the workbook bytes (export.build_workbook) or None; ``attachment_skipped`` says why
     there is none. ``draft`` marks the message unsent, so Outlook opens a downloaded .eml ready to send.
-    ``info`` is an already computed ``insights()`` result for the same frames.
+    ``info`` is an already computed ``insights()`` result for the same frames. ``analysis`` and
+    ``schedule`` are the optional parts for one application (application_analysis, schedule_section).
     """
     generated_at = generated_at or datetime.now()
     info = info or insights(vulns, mbss, cs, devices, changes=changes, staff_columns=staff_columns,
@@ -393,7 +569,7 @@ def build_message(vulns: pd.DataFrame, mbss: pd.DataFrame, cs: pd.DataFrame, dev
     else:
         line = attachment_skipped or "No workbook is attached; export it from the dashboard's Overview page."
     options = {"scope": scope, "report_dates": report_dates or {}, "note": note, "generated_at": generated_at,
-               "attachment_line": line}
+               "attachment_line": line, "analysis": analysis, "schedule": schedule}
 
     message = EmailMessage()
     message["Subject"] = subject

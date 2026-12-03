@@ -77,6 +77,7 @@ email:
   subject: "Security posture: {scope} ({date})"   # {scope} and {date} are filled in
   allowed_recipient_domains: []   # e.g. [example.com]; empty = any address
   max_applications_detailed: 15   # applications with their own findings section in the body
+  max_servers_listed: 60          # servers in the "server by server" table of a single application's email
   attach_workbook: true           # attach the Excel export for the chosen applications
   max_attachment_mb: 20           # a larger workbook is left out (most relays refuse big mails)
   timeout_seconds: 30

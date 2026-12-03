@@ -1,6 +1,6 @@
 """Fix-schedule workflow for one application.
 
-1. build_context()  - what is pending, on which servers, in which environment
+1. build_context()  - what is pending, on which servers, in which environment, and how much work it is
 2. draft_plan()     - rule-based plan in 2 to 4 waves (wave_counts) that already obeys the policy
 3. refine_with_ai() - the scheduling agent improves grouping and sequencing
 4. enforce_schedule (guardrail) - every plan, drafted or refined, is forced back onto
@@ -17,6 +17,7 @@ import pandas as pd
 from agents.scheduler import SchedulerAgent
 from guardrails import input_checks
 from guardrails.output_checks import MAX_WAVES, enforce_schedule, strip_images, wave_limits
+from tools import grouping
 from tools.environment import DEV, PROD, SRC_ASSUMED
 from tools.saudi_calendar import SaudiCalendar, Slot
 
@@ -58,14 +59,21 @@ def build_context(application: str, vulns: pd.DataFrame, mbss: pd.DataFrame, cs:
 
     top_items: dict[str, list[dict[str, Any]]] = {}
     sla: dict[str, dict[str, Any]] = {}
+    fix_groups: dict[str, int] = {}     # per server: different application fixes (one product = one piece of work)
+    reboots: set[str] = set()           # servers where a fix only takes effect after a host restart
     if not vulns.empty:
         touch(vulns)
+        grouped = grouping.with_groups(vulns)
+        fix_groups = (grouped[grouped["Topic"] != "OS Issue"].groupby("Device Name")[grouping.GROUP_KEY]
+                      .nunique().to_dict())
+        reboots = set(grouped.loc[grouped[grouping.RESTART] == grouping.HOST, "Device Name"])
         add(vulns[vulns["Topic"] == "OS Issue"], "os_patching")
         add(vulns[vulns["Topic"] != "OS Issue"], "application_fix")
         for bundle, part in (("os_patching", vulns[vulns["Topic"] == "OS Issue"]),
                              ("application_fix", vulns[vulns["Topic"] != "OS Issue"])):
-            grouped = part.groupby("Title").agg(servers=("Device Name", "nunique"), severity=("Severity", "first"),
-                                                breached=("SLA Status", lambda s: int((s == "Breached").sum())))
+            grouped = part.assign(_late=part["SLA Status"].eq("Breached")).groupby("Title").agg(
+                servers=("Device Name", "nunique"), severity=("Severity", "first"), breached=("_late", "sum"))
+            grouped["breached"] = grouped["breached"].astype(int)
             top_items[bundle] = [{"item": title, **row} for title, row in
                                  grouped.sort_values("servers", ascending=False).head(6).to_dict("index").items()]
         for environment, part in vulns.groupby("Environment"):
@@ -94,6 +102,9 @@ def build_context(application: str, vulns: pd.DataFrame, mbss: pd.DataFrame, cs:
             for column in state_columns if cs[column].isin(["Gap", "Partial"]).any()]
 
     per_server = {ip: info for ip, info in per_server.items() if info["bundles"]}
+    for ip, info in per_server.items():
+        info["fix_groups"] = int(fix_groups.get(ip, 0))
+        info["reboot"] = ip in reboots
     servers = {env: sorted((ip for ip, info in per_server.items() if info["environment"] == env), key=_ip_sort)
                for env in (DEV, PROD)}
     workload = {env: {bundle: {"servers": sum(1 for ip in servers[env] if bundle in per_server[ip]["bundles"]),
@@ -107,15 +118,63 @@ def build_context(application: str, vulns: pd.DataFrame, mbss: pd.DataFrame, cs:
         "sla": sla,
         "top_items": top_items,
         "os_mix": os_mix,
+        "reboots": {env: sum(1 for ip in servers[env] if per_server[ip]["reboot"]) for env in (DEV, PROD)},
         "assumed_production": sum(1 for info in per_server.values() if info["env_source"] == SRC_ASSUMED),
     }
 
 
 # -------------------------------------------------------------------- draft ----
 def _server_minutes(context: dict[str, Any], policies: dict[str, Any]) -> dict[str, int]:
+    """Estimated work per server: the base minutes of each kind of work, stretched by how much of it there is.
+
+    OS patching is one update run however many advisories are open, plus a reboot when one is needed.
+    Application fixes grow with the number of different products to upgrade, MBSS hardening with the
+    number of failed checks and control onboarding with the number of controls missing. A kind of work
+    never grows beyond ``complexity.max_factor`` times its base. Without a ``complexity`` section in
+    policies.yaml the estimate is the plain sum of the base minutes.
+    """
     cost = policies["scheduling"]["minutes_per_server"]
-    return {ip: sum(int(cost.get(bundle, 30)) for bundle in info["bundles"])
-            for ip, info in context["per_server"].items()}
+    rules = policies["scheduling"].get("complexity") or {}
+    most = float(rules.get("max_factor", 1.0)) if rules else 1.0
+    steps = {"application_fix": float(rules.get("per_extra_fix_group", 0)),
+             "mbss_hardening": float(rules.get("per_extra_failed_check", 0)),
+             "cs_control": float(rules.get("per_extra_missing_control", 0))}
+    minutes: dict[str, int] = {}
+    for ip, info in context["per_server"].items():
+        total = 0.0
+        for bundle, count in info["bundles"].items():
+            amount = info.get("fix_groups", 1) if bundle == "application_fix" else count
+            factor = min(most, 1 + steps.get(bundle, 0) * max(0, amount - 1))
+            total += int(cost.get(bundle, 30)) * max(1.0, factor)
+        if info.get("reboot"):
+            total += float(rules.get("reboot_minutes", 0))
+        minutes[ip] = int(round(total))
+    return minutes
+
+
+LEVELS = ("Low", "Medium", "High")
+
+
+def effort(context: dict[str, Any], policies: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    """How much work the application is, per environment: servers, reboots, estimated minutes and a level.
+
+    ``minutes`` adds up every server's estimate (the effort); the plan's own estimate is shorter because
+    servers are worked in parallel. The level comes from the average per server (complexity.levels).
+    """
+    minutes = _server_minutes(context, policies)
+    levels = (policies["scheduling"].get("complexity") or {}).get("levels") or {}
+    medium, high = float(levels.get("medium", 60)), float(levels.get("high", 120))
+    out: dict[str, dict[str, Any]] = {}
+    for environment in (DEV, PROD):
+        servers = context["servers"][environment]
+        total = sum(minutes[ip] for ip in servers)
+        average = total / len(servers) if servers else 0.0
+        out[environment] = {
+            "servers": len(servers), "reboots": sum(1 for ip in servers if context["per_server"][ip].get("reboot")),
+            "minutes": total, "average_minutes": round(average),
+            "level": LEVELS[0] if average < medium else LEVELS[1] if average < high else LEVELS[2],
+        }
+    return out
 
 
 WAVE_MODES = {
@@ -139,7 +198,8 @@ def wave_counts(context: dict[str, Any], policies: dict[str, Any], mode: str = "
 
     default   - waves.default in policies.yaml: one development and one production wave.
     automatic - one development wave; production gets a small first (canary) wave as well when it has
-                more than waves.automatic_split_production_above servers.
+                more than waves.automatic_split_production_above servers, or when its work adds up to
+                more than waves.automatic_split_production_work_hours on three or more servers.
     custom    - what the user picked. Always at least one wave per environment that has servers and at
                 most waves.max_total together (wave_limits).
     """
@@ -148,7 +208,10 @@ def wave_counts(context: dict[str, Any], policies: dict[str, Any], mode: str = "
         wanted = {DEV: int(custom.get(DEV, 1)), PROD: int(custom.get(PROD, 1))}
     elif mode == "automatic":
         above = int(rules.get("automatic_split_production_above", 10))
-        wanted = {DEV: 1, PROD: 2 if len(context["servers"][PROD]) > above else 1}
+        hours = float(rules.get("automatic_split_production_work_hours", 0) or 0)
+        production = context["servers"][PROD]
+        heavy = bool(hours) and len(production) >= 3 and effort(context, policies)[PROD]["minutes"] > hours * 60
+        wanted = {DEV: 1, PROD: 2 if len(production) > above or heavy else 1}
     else:
         default = rules.get("default", {}) or {}
         wanted = {DEV: int(default.get(DEV, 1)), PROD: int(default.get(PROD, 1))}
@@ -193,9 +256,12 @@ def _wave(name: str, environment: str, servers: list[str], context: dict[str, An
         on = [s for s in servers if bundle in context["per_server"][s]["bundles"]]
         findings = sum(context["per_server"][s]["bundles"][bundle] for s in on)
         items.append(f"{BUNDLES[bundle]}: {findings} item(s) on {len(on)} server(s)")
+    restarts = sum(1 for s in servers if context["per_server"][s].get("reboot"))
+    if restarts:
+        items.append(f"Host restart on {restarts} server(s) (kernel, operating system or Windows updates)")
     return {
         "name": name, "environment": environment, "slot_id": "", "servers": servers, "work_items": items,
-        "downtime_expected": "os_patching" in bundles,
+        "downtime_expected": "os_patching" in bundles or bool(restarts),
         "pre_checks": list(_PRE_CHECKS), "post_checks": list(_POST_CHECKS),
         "rollback": " ".join(_ROLLBACK[b] for b in bundles), "rationale": rationale,
     }
@@ -353,3 +419,48 @@ def wave_table(plan: dict[str, Any]) -> pd.DataFrame:
         "Estimated hours": round(wave.get("estimated_minutes", 0) / 60, 1),
         "Downtime": "Yes" if wave.get("downtime_expected") else "No", "Work": "; ".join(wave.get("work_items", [])),
     } for wave in plan["waves"]])
+
+
+# ------------------------------------------------- one call for other pages ----
+def recommended_plan(application: str, vulns: pd.DataFrame, mbss: pd.DataFrame, cs: pd.DataFrame,
+                     calendar: SaudiCalendar, policies: dict[str, Any],
+                     now: datetime | None = None) -> tuple[dict[str, Any], dict[str, int], dict[str, Any] | None]:
+    """(context, wave counts, plan) for one application, sized by its work: the "Automatic" wave mode.
+
+    The plan is the rule-based draft, already on valid windows. It is None when nothing is pending.
+    """
+    context = build_context(application, vulns, mbss, cs)
+    if not context["per_server"]:
+        return context, {}, None
+    counts = wave_counts(context, policies, "automatic")
+    return context, counts, draft_plan(context, calendar, policies, now, counts)
+
+
+def environment_advice(context: dict[str, Any], policies: dict[str, Any]) -> list[str]:
+    """When fixes and restarts may happen in each environment, in plain sentences (no dates)."""
+    calendar, production, rules = policies["calendar"], policies["production"], policies["scheduling"]
+    hours = f"{calendar['working_hours']['start']}–{calendar['working_hours']['end']}"
+    days = f"{calendar['working_days'][0]}–{calendar['working_days'][-1]}"
+    lines = []
+    dev, prod = context["servers"][DEV], context["servers"][PROD]
+    reboots = context.get("reboots", {})
+    if dev:
+        restart = (f" {reboots.get(DEV, 0)} of them need a restart: do it straight after the fix."
+                   if reboots.get(DEV) else "")
+        lines.append(f"Development ({len(dev):,} server(s)): fixes can be applied at any time; working hours "
+                     f"({days} {hours}) are suggested so engineers are on hand.{restart}")
+    if prod:
+        night, weekend = production["night_window"], production["weekend_day_window"]
+        restart = (f" {reboots.get(PROD, 0)} of them need a restart: do it inside the same window, at most "
+                   f"{rules['max_parallel_servers']} servers at a time so the service stays up."
+                   if reboots.get(PROD) else "")
+        lines.append(f"Production ({len(prod):,} server(s)): only outside working hours, every night "
+                     f"{night['start']}–{night['end']} or Friday and Saturday {weekend['start']}–{weekend['end']} "
+                     f"({calendar['timezone']}), and never on a Saudi public holiday.{restart}")
+    if dev and prod:
+        lines.append(f"Production starts {rules['soak_days_before_production']} day(s) after development, once the "
+                     "fixes have been seen to work there.")
+    if context.get("assumed_production"):
+        lines.append(f"{context['assumed_production']:,} server(s) have no confirmed environment and are treated as "
+                     "production.")
+    return lines

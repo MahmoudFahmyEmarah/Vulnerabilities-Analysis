@@ -1,4 +1,7 @@
-"""Email report: the numbers and main findings for chosen applications, with the Excel workbook attached."""
+"""Email report: the numbers and main findings for chosen applications, with the Excel workbook attached.
+
+For one application the email can also carry its analysis (findings by kind of fix, server by server)
+and its fix schedule: the approved one, or the recommended windows when nobody has approved one."""
 from __future__ import annotations
 
 from datetime import datetime
@@ -10,9 +13,11 @@ import streamlit as st
 
 import settings
 from tools import data_loader as dl, environment as env, history
-from ui import state, theme
+from tools.saudi_calendar import SaudiCalendar
+from ui import handoff, state, theme
 from ui.views import overview
 from workflows import email_report as mail, export
+from workflows import schedule as schedule_workflow
 
 ALL_APPS = "All applications in scope"
 _WORKBOOKS: dict[tuple, bytes] = {}   # the last workbooks built, so Send and Download do not build twice
@@ -97,6 +102,63 @@ def _workbook(key: tuple, frames: tuple[pd.DataFrame, ...], options: dict) -> by
     return _WORKBOOKS[key]
 
 
+def _application_parts(apps: list[str], frames: tuple[pd.DataFrame, ...], hostnames: dict[str, str],
+                       policies: dict, mail_config: dict, now: datetime) -> tuple[dict | None, dict | None]:
+    """The analysis and schedule parts of the email, offered when exactly one application is chosen."""
+    if len(apps) != 1:
+        st.caption("Choose a single application to add its findings by kind of fix, its servers one by one and "
+                   "its fix schedule to the email.")
+        return None, None
+    application = apps[0]
+    p_vulns, p_mbss, p_cs, p_devices = frames
+    for key, default in (("e_kinds", True), ("e_servers", False), ("e_schedule", False)):
+        st.session_state.setdefault(key, default)
+    with st.container(border=True):
+        theme.title(f"Analysis of {application}", "Extra parts of the email for a single application.")
+        one, two, three = st.columns(3)
+        kinds = one.toggle("Findings by kind of fix", key="e_kinds",
+                           help="Vulnerabilities grouped by the fix that closes them, failed MBSS checks by control "
+                                "family and CS gaps, each with what closes it. No server is named.")
+        servers = two.toggle("Server by server", key="e_servers",
+                             help="One row per server with what is open on it in each check, and the servers of "
+                                  "each schedule wave. This writes server addresses and host names in the email "
+                                  "body: leave it off for recipients who should not see them.")
+        with_schedule = three.toggle("Fix schedule", key="e_schedule",
+                                     help="The schedule approved on the Fix Schedule page. When none is approved, "
+                                          "the recommended fix and restart windows for each environment.")
+        if servers:
+            st.caption(":material/warning: Server addresses and host names of this application will be in the "
+                       "email body. Check the recipients.")
+        analysis = None
+        if kinds or servers:
+            analysis = mail.application_analysis(
+                application, p_vulns, p_mbss, p_cs, p_devices, hostnames=hostnames,
+                staff_columns=policies["llm_input"].get("never_send", export.STAFF_COLUMNS), kinds=kinds,
+                servers=servers, max_servers=int(mail_config.get("max_servers_listed", 60)))
+        section = None
+        if with_schedule:
+            calendar = SaudiCalendar(policies)
+            context, _, plan = schedule_workflow.recommended_plan(application, p_vulns, p_mbss, p_cs, calendar, policies)
+            approval = handoff.approved(application, context, calendar.now()) if plan else None
+            section = mail.schedule_section(approval["plan"] if approval else plan, context, policies,
+                                            approved_by=approval["by"] if approval else "",
+                                            approved_at=approval["at"] if approval else None, servers=servers)
+            left, right = st.columns([3, 1.2], vertical_alignment="center")
+            if section is None:
+                left.caption("Nothing is pending for this application, so there is no schedule to add.")
+            elif approval:
+                left.caption(f":material/task_alt: The email carries the schedule approved by {approval['by']} on "
+                             f"{approval['at']:%a %d %b %H:%M}.")
+            else:
+                left.caption("No schedule is approved for this application, so the email recommends fix and restart "
+                             "windows for each environment and says they are not approved yet. Approve one on the "
+                             "Fix Schedule page to send it as agreed.")
+            if right.button("Open Fix Schedule", key="e_to_schedule", icon=":material/event:", width="stretch",
+                            disabled=section is None or not handoff.can_open("schedule")):
+                handoff.open_schedule(application)
+    return analysis, section
+
+
 def render() -> None:
     data = state.load()
     config = settings.load_config()
@@ -115,7 +177,8 @@ def render() -> None:
         "Email the posture of chosen applications",
         "Pick one platform, several applications or all of them. The email gives the headline numbers, a table per "
         "application and each application's main findings, with the Excel workbook for those applications attached. "
-        "Server addresses and staff names are not written in the email body.",
+        "For a single application it can add the findings by kind of fix, the servers one by one and the fix "
+        "schedule. Staff names are never written in the body; server addresses only when you switch that part on.",
         [("Scope:", state.scope_label()), ("Email relay:", "set up" if smtp.configured else "not set up")],
     )
     for message in data.errors.values():
@@ -159,6 +222,7 @@ def render() -> None:
 
     scope = _scope_label(picked, apps)
     now = datetime.now(ZoneInfo(timezone))
+    analysis, plan_section = _application_parts(apps, frames, state.hostnames(data), policies, mail_config, now)
     report_dates = {
         "Vulnerability report as of": state.as_of(data.vulns, "Last Scan Date Time"),
         "MBSS report as of": state.as_of(data.mbss, "Evaluation Date"),
@@ -209,7 +273,8 @@ def render() -> None:
             *frames, to=to, cc=cc, sender=smtp.sender, subject=subject, scope=scope, report_dates=report_dates,
             note=note, attachment=blob, attachment_skipped=skipped, changes=changes, staff_columns=staff_columns,
             attachment_name=f"security_posture_{now:%Y-%m-%d}.xlsx".replace(" ", "_"),
-            max_applications=detailed, generated_at=now, draft=draft, info=info)
+            max_applications=detailed, generated_at=now, draft=draft, info=info, analysis=analysis,
+            schedule=plan_section)
 
     one, two, three = st.columns([1.2, 1.2, 3], vertical_alignment="center")
     can_send = smtp.configured and bool(to) and not problems
@@ -241,4 +306,5 @@ def render() -> None:
         with st.container(height=640, border=False):
             st.html(mail.render_html(info, scope=scope, report_dates=report_dates, note=note, generated_at=now,
                                      attachment_line=("The Excel workbook for these applications is attached."
-                                                      if attach else "No workbook is attached.")))
+                                                      if attach else "No workbook is attached."),
+                                     analysis=analysis, schedule=plan_section))

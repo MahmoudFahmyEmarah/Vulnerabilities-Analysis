@@ -5,6 +5,8 @@ One place to track three security checks for the platform's servers, with AI hel
 - **Vulnerabilities** — open Qualys findings, SLA status, split into OS issues and application issues
 - **MBSS** — failed Minimum Baseline Security Standard controls
 - **CS Controls** — coverage of antivirus, EDR, SIEM, vulnerability scanning, the Qualys agent and PAM
+- **Application view** — one application server by server: what is open on each server in all three checks,
+  similar findings grouped by the fix that closes them, with the schedule and the email one click away
 - **Trends** — what changed since last week (new, fixed, still open, not rescanned) and the weekly trend
 - **Fix Schedule** — a per-application plan in 2 to 4 waves: development first, production only outside Saudi
   working hours
@@ -151,6 +153,28 @@ report at once:
 The sidebar scope and the user's own application groups apply first. Names of people are left out of the
 downloads, as in Export to Excel. The filter rules are in `tools/explore.py`.
 
+### One application, server by server
+
+The **Application view** page takes one application and shows it from the server's side:
+
+- **By server**: one row per server (address, host name, environment, open vulnerabilities, past SLA, failed MBSS
+  checks, CS controls missing, whether a restart is needed). Select a server to see everything open on it.
+- **By issue group**: findings that one fix closes are one group. All kernel advisories are one group (one kernel
+  update and a reboot), all other Linux package advisories are one, the monthly Windows updates are one, and the
+  rest go by product (Log4j, Java, Tomcat ...). Failed MBSS checks are grouped by control family (SSH settings,
+  mount options, audit and logging ...) and CS gaps by control.
+- For a group the page gives a short analysis, **the fix the report itself gives** (the packages and the version
+  each needs, the missing Windows patches, the paths where a product was found, the solution text, and for Linux
+  the package-manager commands built from those packages) and an **AI recommendation for the whole group**,
+  stored and reused like the per-finding ones.
+- **Recommended schedule**: how much work the application is, when it may happen in each environment, and the
+  waves.
+
+*Plan the fixes* opens the Fix Schedule page with this application and a schedule already built. *Email this
+analysis* opens the Email report page with this application, its findings by kind, its servers and its schedule.
+The grouping rules are in `tools/grouping.py`; a title no rule matches goes to its product, or to *Other
+findings*.
+
 ### Finding a server
 
 The Vulnerabilities, MBSS and CS Controls pages have a *Server* search box. A complete address finds that server
@@ -182,11 +206,21 @@ offers three choices (`guardrails/policies.yaml` → `scheduling.waves`):
 
 - **One per environment** (the default): one development wave, then one production wave;
 - **Automatic**: production also gets a small first wave (a canary, `canary_fraction` of its servers) when it has
-  more than `automatic_split_production_above` servers;
+  more than `automatic_split_production_above` servers, or when its work adds up to more than
+  `automatic_split_production_work_hours` on three or more servers;
 - **Custom**: pick the waves per environment, at least one each and **4 at most** in total (`max_total`).
 
 A wave whose servers do not fit in one change window continues in the next free windows of its environment;
 the timeline shows one row per wave and one bar per window, and the CSV has one row per window.
+
+The time a server needs follows the work on it, not the number of findings (`scheduling.minutes_per_server` and
+`scheduling.complexity`): OS patching is one update run however many advisories are open, plus a restart when the
+kernel or a core library changes; application fixes grow with the number of different products to upgrade, MBSS
+hardening with the number of failed checks and control onboarding with the number of missing controls.
+
+**Approve this schedule** keeps the plan for the session as the agreed one. The email for that application then
+shows it as approved; without an approval the email shows the same windows as a recommendation. An approval ends
+when the application's servers change or the plan has finished, and it is not stored on disk.
 
 The model never writes dates. It picks the window each wave starts in by id, from a list the Saudi calendar
 produces, and `guardrails/output_checks.enforce_schedule` re-checks every wave: extra waves are merged, a
@@ -235,7 +269,18 @@ The *Email report* page emails the posture of one platform, several applications
 has the headline numbers (servers, open vulnerabilities, past SLA, due soon, severity, OS and application
 issues, MBSS failures, CS gaps, and new / fixed since the previous report), a table per application, and for
 each application its top findings, failed MBSS controls and CS controls with gaps. The Excel export for those
-applications is attached. Server addresses and staff names are never written in the email body.
+applications is attached. Staff names are never written in the email body.
+
+When a single application is chosen, three switches add its analysis:
+
+- **Findings by kind of fix**: vulnerabilities grouped by the fix that closes them, failed MBSS checks by control
+  family and CS gaps, each with what closes it. No server is named.
+- **Server by server**: one row per server with what is open on it in each check, and the servers of each
+  schedule wave. This is the only part that writes server addresses and host names in the body, and it is off
+  unless you switch it on or come from the Application view. `email.max_servers_listed` caps the table.
+- **Fix schedule**: the schedule approved on the Fix Schedule page. When none is approved, the recommended fix and
+  restart windows for each environment, marked as not yet approved: development at any time, production outside
+  working hours.
 
 Sending needs your organisation's SMTP relay in `.env` or in the CML Application's environment variables:
 `SMTP_HOST`, `SMTP_PORT` (587), `SMTP_STARTTLS` (true), `SMTP_SSL` (false), `SMTP_USERNAME`, `SMTP_PASSWORD`
@@ -279,7 +324,8 @@ cml_app.py          launcher for a CML Application
 config.yaml         application settings
 agents/             model gateway (endpoints, OpenAI and Command A styles, failover) and the agents
 prompts/            system prompts, templates, few-shot examples, changelog
-tools/              report loaders, OS/application rules, environment resolver, Saudi calendar, SSH runner
+tools/              report loaders, OS/application rules, fix groups, environment resolver, Saudi calendar,
+                    SSH runner
 memory/             knowledge base (SQLite): stored recommendations and labels
 workflows/          recommendation flow, fix-schedule flow, Excel export, email report, Ansible files
 guardrails/         what may be sent to the model, checks on what comes back, change-window policy

@@ -134,8 +134,11 @@ The rules. Changes also apply without a restart.
   `remove_dates`.
 - `production`: night and weekend change windows.
 - `scheduling`: soak days before production, canary share, servers in parallel, minutes per server per type of
-  work, and `waves` (the default of one development and one production wave, at most 4 in total, and the
-  "Automatic" threshold).
+  work, `complexity` (how the amount of work on a server stretches those minutes, the minutes a restart adds, and
+  from which average an application counts as medium or high), and `waves` (the default of one development and
+  one production wave, at most 4 in total, and the two "Automatic" thresholds: servers and hours of work).
+  A project that keeps an older `policies.yaml` still works: without `complexity` the estimate is the plain
+  minutes per type of work.
 - `remote_run`:
   - `enabled`: set it to false to switch Run on servers off entirely;
   - session length (30 minutes), time-outs, servers per run;

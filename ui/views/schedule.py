@@ -9,7 +9,7 @@ from agents import base_agent
 from agents.base_agent import AgentError
 from tools import environment as env
 from tools.saudi_calendar import SaudiCalendar
-from ui import charts, state, theme
+from ui import charts, handoff, state, theme
 from workflows import playbook
 from workflows import schedule as workflow
 
@@ -43,12 +43,13 @@ def _wave_controls(context: dict, policies: dict) -> dict[str, int]:
     above = int(policies["scheduling"].get("waves", {}).get("automatic_split_production_above", 10))
     dev_n, prod_n = len(context["servers"][env.DEV]), len(context["servers"][env.PROD])
     one, two, three = st.columns([2.4, 1, 1], vertical_alignment="bottom")
+    if st.session_state.get("s_wave_mode") not in workflow.WAVE_MODES:   # another page may have chosen the mode
+        st.session_state["s_wave_mode"] = "default"
     mode = one.segmented_control(
-        "Waves", list(workflow.WAVE_MODES), format_func=workflow.WAVE_MODES.get, default="default",
-        key="s_wave_mode",
+        "Waves", list(workflow.WAVE_MODES), format_func=workflow.WAVE_MODES.get, key="s_wave_mode",
         help=("**One per environment** (the default): one development wave, then one production wave.  \n"
               f"**Automatic:** production also gets a small first wave (canary) when it has more than {above} "
-              "servers.  \n"
+              "servers, or a lot of work on three or more.  \n"
               f"**Custom:** choose the waves per environment, {limit} at most in total.  \n"
               "A wave whose servers do not fit in one change window continues in the next free windows.")) or "default"
     custom = {env.DEV: 1, env.PROD: 1}
@@ -165,6 +166,8 @@ def render() -> None:
     if not applications:
         st.info("No application in this scope has pending work.")
         return
+    if st.session_state.get("s_app") not in applications:   # set by another page, or left the scope
+        st.session_state.pop("s_app", None)
     with st.container(border=True):
         one, two = st.columns([2, 2])
         application = one.selectbox("Application", applications, key="s_app",
@@ -187,8 +190,13 @@ def render() -> None:
                           "Items": numbers["findings"]}
                          for environment, bundles in context["workload"].items()
                          for bundle, numbers in bundles.items() if numbers["servers"]])
+    effort = workflow.effort(context, policies)
     with st.expander("Pending work for this application", expanded=False):
         st.dataframe(work, hide_index=True)
+        st.caption("Estimated work, from the kinds of fix on each server: " + "; ".join(
+            f"{environment} {numbers['minutes'] / 60:.1f} h on {numbers['servers']} server(s), "
+            f"{numbers['reboots']} restart(s), complexity {numbers['level'].lower()}"
+            for environment, numbers in effort.items() if numbers["servers"]) + ".")
         if context["assumed_production"]:
             st.caption(f"{context['assumed_production']} server(s) have no confirmed environment and are treated as production.")
 
@@ -206,7 +214,7 @@ def render() -> None:
         st.caption("The AI-refined plan was made for other servers or another day, so the draft is shown again.")
     plan = saved["plan"] if saved else draft
 
-    left, middle, _ = st.columns([1.3, 1.3, 4])
+    left, middle, third, fourth, _ = st.columns([1.3, 1.3, 1.5, 1.5, 1.4])
     configured = base_agent.is_configured()
     if left.button("Refine with AI", type="primary", icon=":material/auto_awesome:", disabled=not configured,
                    key="s_refine", width="stretch"):
@@ -221,6 +229,31 @@ def render() -> None:
         plan = draft
     if not configured:
         st.caption("No model endpoint is configured, so this is the rule-based draft. Add the endpoint on the Settings page.")
+
+    # Approving keeps this plan for the session: the email for the application then carries it as the
+    # approved schedule. Until then the email only recommends windows.
+    approval = handoff.approved(application, context, calendar.now())
+    if third.button("Withdraw approval" if approval else "Approve this schedule", key="s_approve", width="stretch",
+                    icon=":material/undo:" if approval else ":material/task_alt:",
+                    help="An approved schedule is what the email for this application shows. It stays approved "
+                         "for this session, while the application's servers are the same."):
+        if approval:
+            handoff.withdraw(application)
+        else:
+            handoff.approve(application, plan, context, calendar.now())
+        st.rerun()
+    if fourth.button("Email this schedule", key="s_to_email", icon=":material/mail:", width="stretch",
+                     disabled=not handoff.can_open("email"),
+                     help="Opens the Email report page for this application with its findings and this schedule."):
+        handoff.open_email(application)
+    if approval:
+        if not handoff.same_plan(approval["plan"], plan):
+            st.warning(f"The schedule approved by {approval['by']} is a different one (other waves, checks or an "
+                       "AI refinement). The email uses the approved one; approve again to replace it.",
+                       icon=":material/warning:")
+        else:
+            st.success(f"Approved by {approval['by']} on {approval['at']:%a %d %b %H:%M}. The email for "
+                       f"{application} carries this schedule.", icon=":material/task_alt:")
 
     _show_plan(plan, calendar, context)
 
