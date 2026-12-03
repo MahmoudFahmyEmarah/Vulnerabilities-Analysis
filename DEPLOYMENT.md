@@ -44,10 +44,24 @@ sign in, but the page is plain HTTP: put it behind HTTPS (a reverse proxy) or us
 ## 2. On CML
 
 1. **Create the project.** Go to **Projects → New Project** and upload the zip, or point it at the Git repository.
-2. **Install the libraries once.** Start a session with a **Python 3.11+** runtime, open its terminal and run
-   `pip install -r requirements.txt`. Repeat this whenever `requirements.txt` changes.
+2. **Install the libraries once.** Start a session with a **Python 3.11+** runtime, open its terminal and run:
+
+   ```bash
+   python -m venv .venv
+   ```
+
+   ```bash
+   .venv/bin/pip install -r requirements.txt
+   ```
+
+   This gives the dashboard its own environment in the project folder. `cml_app.py` finds `.venv` by itself, and
+   the packages the CML runtime ships (mlflow, botocore, langchain and others) are left exactly as they were.
+   Repeat the second command whenever `requirements.txt` changes.
+
+   *Without `.venv`:* `pip install -r requirements.txt` also works, and `cml_app.py` then uses the runtime's own
+   Python. pip ends with "dependency conflicts" for the runtime's packages in that case; see Troubleshooting.
 3. **Add the reports** to `latest_Data/` in the project, or upload them later on the Settings page.
-4. **Create the first admin** in the same session terminal: `python -m tools.auth add <name> --role admin`
+4. **Create the first admin** in the same session terminal: `.venv/bin/python -m tools.auth add <name> --role admin`
    (the password is asked for and not shown). The account file is `memory/store/users.json` in the project, so the
    application sees it.
 5. **Create the application.** Go to **Applications → New Application** and set:
@@ -187,6 +201,8 @@ Python with the libraries installed, the three reports and a first admin account
 
 | What you see | Why | What to do |
 |---|---|---|
+| `pip install -r requirements.txt` ends with *ERROR: pip's dependency resolver does not currently take into account all the packages that are installed* and lines such as *langchain 0.2.16 requires numpy<2*, *mlflow-skinny requires protobuf<5*, *botocore requires python-dateutil<3*, followed by *Successfully installed ...* | The install worked. The libraries went into the CML runtime's own environment, where pandas 3 needs newer NumPy, protobuf and packaging than the runtime's bundled langchain, mlflow, botocore and raz-client were built for. The dashboard uses none of those packages | Nothing, if the project is only for the dashboard: start the application. If the same project also needs the runtime's mlflow, boto3 or langchain, install into `.venv` instead (section 2, step 2) and undo the change to the runtime's packages with `pip uninstall -y -r requirements.txt`, then `pip install "numpy<2" "protobuf==4.25.3" "packaging<24" "typing-extensions==4.10.0" "python-dateutil<3" "importlib-metadata<8"` |
+| The application log says *... has no Streamlit installed. Trying the next choice.* | `.venv` exists but the libraries were not installed into it | Run `.venv/bin/pip install -r requirements.txt` in a session terminal and restart the application |
 | `pip` says *Could not find a version that satisfies the requirement streamlit~=1.67* (or pandas 3) | The Python in that session is older than 3.11 | Start the session, and set the application, on a Python 3.11 or 3.12 runtime; check with `python --version` |
 | The application log shows `_ARRAY_API not found` or `numpy.core.multiarray failed to import` from matplotlib | The CML runtime's own matplotlib is built for NumPy 1, and pandas 3 needs NumPy 2. CML imports matplotlib when a session or application starts; the dashboard itself does not use it | `requirements.txt` now installs a matplotlib built for NumPy 2. On a project installed earlier, run `pip install --upgrade "matplotlib>=3.9"` in a session terminal, then restart the application |
 | *Model call failed (LengthFinishReasonError)* on an AI fix | The answer did not fit in `llm.max_tokens` | Raise `llm.max_tokens` in `config.yaml` (8000 by default), or set `llm.reasoning_effort: low` for gpt-oss |
