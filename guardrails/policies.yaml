@@ -30,11 +30,19 @@ scheduling:
     default: {Development: 1, Production: 1}   # "One per environment" on the Fix Schedule page
     max_total: 4                   # all environments together; the page lets users pick 1-3 per environment within this
     automatic_split_production_above: 10       # "Automatic" adds a small first production wave above this many servers
+    automatic_split_production_work_hours: 12  # ... or when production work adds up to more than this on 3+ servers
   minutes_per_server:
     os_patching: 45
     application_fix: 60
     mbss_hardening: 30
     cs_control: 20
+  complexity:                      # how the amount of work on a server stretches the minutes above
+    per_extra_fix_group: 0.5       # each further product to upgrade adds half the application_fix minutes
+    per_extra_failed_check: 0.02   # each further failed MBSS check adds 2 % of the mbss_hardening minutes
+    per_extra_missing_control: 0.5 # each further missing CS control adds half the cs_control minutes
+    max_factor: 2.5                # a kind of work never grows beyond this many times its base minutes
+    reboot_minutes: 15             # added once per server that needs a host restart
+    levels: {medium: 60, high: 120}  # average minutes per server from which an application is Medium / High
 
 remote_run:
   # "Run on servers" page: SSH from the dashboard host to servers in the reports. Credentials are typed

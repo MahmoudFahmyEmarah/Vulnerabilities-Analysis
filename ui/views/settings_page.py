@@ -56,10 +56,39 @@ def _test_endpoints(endpoints: list[gateway.Endpoint]) -> None:
         with st.spinner(f"Testing {len(picked)} endpoint(s)…"):
             st.session_state["ep_tests"] = gateway.probe_all([by_id[i] for i in picked])
     results = st.session_state.get("ep_tests") or []
-    if results:
-        st.dataframe(pd.DataFrame([{"Endpoint": h.endpoint, "Result": "OK" if h.ok else "Failed", "Seconds": h.seconds,
-                                    "Answer or error": h.error or h.answer} for h in results]),
-                     hide_index=True, column_config={"Answer or error": st.column_config.TextColumn(width="large")})
+    if not results:
+        return
+    passed = sum(1 for health in results if health.ok)
+    if passed == len(results):
+        st.success(f"All {len(results)} tested endpoint(s) passed.", icon=":material/check_circle:")
+    elif passed:
+        st.warning(f"{passed} of {len(results)} tested endpoints passed. The AI features use the first one that "
+                   "answers, in the order of the table.", icon=":material/rule:")
+    else:
+        st.error(f"None of the {len(results)} tested endpoint(s) passed, so the AI features cannot answer yet.",
+                 icon=":material/error:")
+    for health in results:
+        _test_result(health)
+
+
+def _plain(text: object) -> str:
+    """Text from a server or a settings field, made safe to place inside a Markdown message."""
+    return "".join("\\" + char if char in "\\`*_[]<>#|~" else char for char in " ".join(str(text).split()))
+
+
+def _test_result(health: gateway.Health) -> None:
+    """One endpoint's test: green when it passed, red with what happened and what to do when it failed."""
+    name = _plain(health.endpoint)
+    if health.ok:
+        st.success(f"**{name}: passed** in {health.seconds} s. The model answered “{_plain(health.answer)}”.",
+                   icon=":material/check_circle:")
+        return
+    st.error(f"**{name}: failed** after {health.seconds} s.  \n"
+             f"**What happened:** {_plain(health.problem)}  \n"
+             f"**What to do:** {_plain(health.fix)}", icon=":material/error:")
+    detail = health.error + (f"\nThe model answered: {health.answer}" if health.answer else "")
+    with st.expander(f"Technical detail for {health.endpoint}"):
+        st.code(detail, language=None, wrap_lines=True)
 
 
 def _edit_endpoint(saved: list[gateway.Endpoint]) -> None:
@@ -162,6 +191,13 @@ def _model_section() -> None:
         if endpoints:
             st.dataframe(_endpoint_rows(endpoints), hide_index=True,
                          column_config={"URL called": st.column_config.TextColumn(width="large")})
+            if not gateway.saved_endpoints():
+                st.info("Only the LLM_BASE_URL endpoint is set here. Endpoints added on this page are kept in "
+                        f"{_shown(gateway.endpoints_file())} on this machine: they do not travel with the code, so "
+                        "copy that file from where you set them up, or add them below.", icon=":material/info:")
+            if any(e.source == gateway.ENV_SOURCE for e in endpoints):
+                st.caption("LLM_BASE_URL is set outside this page, so it cannot be edited here. Its certificate check "
+                           "follows LLM_CA_BUNDLE (a CA file) and LLM_VERIFY_TLS (false switches the check off).")
             _test_endpoints(endpoints)
         else:
             st.info("No endpoint yet. Add one below; the AI buttons stay off until one is saved.")

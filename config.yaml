@@ -31,6 +31,9 @@ llm:
   max_tokens: 8000
   reasoning_effort: ""   # low / medium / high for reasoning models (gpt-oss); blank = the server's default
   timeout_seconds: 180
+  # A CA certificate file (.pem / .crt) trusted for every endpoint, for an organisation's internal CA.
+  # The LLM_CA_BUNDLE variable overrides it. The operating system's trusted certificates are always used too.
+  ca_bundle: ""
   json_mode: true      # ask for response_format=json_object; falls back automatically if unsupported
   max_retries: 1       # extra attempts when the answer is not valid JSON
 
@@ -74,6 +77,7 @@ email:
   subject: "Security posture: {scope} ({date})"   # {scope} and {date} are filled in
   allowed_recipient_domains: []   # e.g. [example.com]; empty = any address
   max_applications_detailed: 15   # applications with their own findings section in the body
+  max_servers_listed: 60          # servers in the "server by server" table of a single application's email
   attach_workbook: true           # attach the Excel export for the chosen applications
   max_attachment_mb: 20           # a larger workbook is left out (most relays refuse big mails)
   timeout_seconds: 30
