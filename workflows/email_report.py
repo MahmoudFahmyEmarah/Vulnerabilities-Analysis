@@ -291,28 +291,31 @@ def application_analysis(application: str, vulns: pd.DataFrame, mbss: pd.DataFra
             out["more_servers"] = max(0, len(table) - max_servers)
             out["servers"] = table.head(max_servers)[
                 ["Server", "Host name", "Environment", "Vulnerabilities", "Past SLA", "Kinds of findings",
-                 "MBSS failed", "MBSS families", "CS controls missing", "Restart"]]
+                 "MBSS failed", "MBSS families", "CS controls missing", "Reboot", "Reboot because"]]
     return out
 
 
 def schedule_section(plan: dict[str, Any] | None, context: dict[str, Any], policies: dict[str, Any], *,
                      approved_by: str = "", approved_at: datetime | None = None,
-                     servers: bool = False) -> dict[str, Any] | None:
+                     servers: bool = False, covers: str = "") -> dict[str, Any] | None:
     """The fix schedule of one application for the email, or None when nothing is pending.
 
     With ``approved_by`` it is the schedule somebody approved on the Fix Schedule page. Without it the
     same waves are a recommendation, and the email says so. ``servers`` adds the server list of every
-    wave (addresses in the body, as for application_analysis).
+    wave (addresses in the body, as for application_analysis). ``covers`` says which servers an
+    approved schedule is for when it is not all of them ("only the servers that need a reboot").
     """
     if not plan or not plan.get("waves"):
         return None
     table = schedule_workflow.wave_table(plan)
     waves = table.assign(Starts=table["Starts"].map(lambda value: f"{value:%a %d %b %H:%M}"),
                          Ends=table["Ends"].map(lambda value: f"{value:%a %d %b %H:%M}"))[
-        ["Wave", "Environment", "Starts", "Ends", "Servers", "Estimated hours", "Downtime", "Work"]]
+        ["Wave", "Environment", "Starts", "Ends", "Servers", "Servers to reboot", "Estimated hours", "Work"]]
     if approved_by:
         when = f" on {approved_at:%d %b %Y %H:%M}" if approved_at else ""
-        title, status = "Fix schedule (approved)", f"Approved by {approved_by}{when}. Times are in Riyadh time."
+        planned = sum(len(wave["servers"]) for wave in plan["waves"])
+        scope = f" It covers {covers} ({planned:,} server(s))." if covers else ""
+        title, status = "Fix schedule (approved)", f"Approved by {approved_by}{when}.{scope} Times are in Riyadh time."
     else:
         title = "Recommended fix and restart windows (not yet approved)"
         status = ("Nobody has approved a schedule for this application yet. These windows are the dashboard's "

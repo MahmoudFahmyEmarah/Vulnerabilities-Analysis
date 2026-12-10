@@ -5,6 +5,9 @@ app:
   data_dir: latest_Data            # folder scanned for the three report files
   server_list: MS_All_servers.xlsx # team server inventory (IP, Application, Enviroment, Hostname)
   environment_overrides: reference/environment_overrides.csv
+  # Server lists that application owners upload on the Application view page (one file for all
+  # applications; it opens in Excel). Git-ignored: it holds server addresses.
+  application_inventories: reference/application_inventories.csv
   # Reference inventory of the AI platform servers. For the servers it lists, its platform name
   # and environment win over what the reports say. Remove the line to switch this off.
   ai_inventory: reference/AI Platforms Inventory -V2.0.xlsx

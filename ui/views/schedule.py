@@ -9,7 +9,7 @@ from agents import base_agent
 from agents.base_agent import AgentError
 from tools import environment as env
 from tools.saudi_calendar import SaudiCalendar
-from ui import charts, handoff, state, theme
+from ui import app_scope, charts, handoff, state, theme
 from workflows import playbook
 from workflows import schedule as workflow
 
@@ -130,8 +130,8 @@ def _show_plan(plan: dict, calendar: SaudiCalendar, context: dict) -> None:
                 theme.badges([(wave["environment"], "solid" if wave["environment"] == env.PROD else "orange"),
                               (f"{len(wave['windows'])} window(s)", ""),
                               (f"Policy check: {failing[0] if failing else checks[0][1]}", "red" if failing else "gray"),
-                              ("Downtime expected" if wave.get("downtime_expected") else "No downtime expected",
-                               "red" if wave.get("downtime_expected") else "gray")])
+                              (f"{len(wave.get('reboot_servers', []))} server(s) reboot"
+                               if wave.get("reboot_servers") else "No reboot", "red" if wave.get("reboot_servers") else "gray")])
                 if wave.get("rationale"):
                     st.markdown(f"*{wave['rationale']}*")
                 left, right = st.columns(2)
@@ -145,11 +145,14 @@ def _show_plan(plan: dict, calendar: SaudiCalendar, context: dict) -> None:
                                   f"{len(window['servers'])} server(s), about {window['estimated_minutes']} of "
                                   f"{window['window_minutes']} min")
                     left.code(", ".join(window["servers"]), language=None, wrap_lines=True)
+                if wave.get("reboot_servers"):
+                    right.markdown(f"**Reboot** · {len(wave['reboot_servers'])} of {len(wave['servers'])} server(s)")
+                    right.code(", ".join(wave["reboot_servers"]), language=None, wrap_lines=True)
 
 
 def render() -> None:
     data = state.load()
-    vulns, mbss, cs, _ = state.filtered(data)
+    vulns, mbss, cs, devices = state.filtered(data)
     policies = settings.load_policies()
     calendar = SaudiCalendar(policies)
     hours = policies["calendar"]["working_hours"]
@@ -163,27 +166,52 @@ def render() -> None:
     )
 
     applications = _applications(vulns, mbss, cs)
+    applications += [name for name in app_scope.applications_with_inventory() if name not in applications]
     if not applications:
         st.info("No application in this scope has pending work.")
         return
     if st.session_state.get("s_app") not in applications:   # set by another page, or left the scope
         st.session_state.pop("s_app", None)
+    if st.session_state.get("s_servers") not in workflow.SERVER_CHOICES:
+        st.session_state["s_servers"] = "all"
     with st.container(border=True):
-        one, two = st.columns([2, 2])
+        one, two, three = st.columns([2, 1.6, 1.6])
         application = one.selectbox("Application", applications, key="s_app",
                                     help="Sorted by findings past SLA, then by open items.")
         include = two.pills("Include", list(SOURCES), selection_mode="multi", default=list(SOURCES), key="s_include")
         include = include or list(SOURCES)
+        which = three.selectbox(
+            "Servers to plan", list(workflow.SERVER_CHOICES), format_func=workflow.SERVER_CHOICES.get, key="s_servers",
+            help="A server needs a reboot when one of its fixes ends in one: a kernel update, a core system "
+                 "package, a Windows update, an operating system upgrade or a boot-time baseline setting. Plan "
+                 "those servers on their own when the reboot needs its own change, or leave them out to fix "
+                 "everything that needs no reboot first.")
         empty = pd.DataFrame()
+        # Where this application's servers come from: the report, or the inventory uploaded on the Application view.
+        source = app_scope.picker(st, application, app_scope.available(application), "s_source")
+        chosen = app_scope.scope(data, application, source, filtered=(vulns, mbss, cs, devices))
+        if chosen.source != app_scope.REPORT:
+            st.caption(f"Servers from: {app_scope.LABELS[chosen.source].lower()} ({len(chosen.listed):,} server(s) in "
+                       "the stored inventory).")
+        of_app = {"vulns": chosen.vulns, "mbss": chosen.mbss, "cs": chosen.cs}
+        pending = workflow.pending_servers(of_app["vulns"], of_app["mbss"], of_app["cs"])
         selected = {
-            "vulns": vulns[vulns["Applications"] == application] if "Vulnerabilities" in include and not vulns.empty else empty,
-            "mbss": mbss[mbss["Applications"] == application] if "MBSS" in include and not mbss.empty else empty,
-            "cs": cs[cs["Applications"] == application] if "CS controls" in include and not cs.empty else empty,
+            "vulns": of_app["vulns"] if "Vulnerabilities" in include else empty,
+            "mbss": of_app["mbss"] if "MBSS" in include else empty,
+            "cs": of_app["cs"] if "CS controls" in include else empty,
         }
+        everyone = workflow.pending_servers(selected["vulns"], selected["mbss"], selected["cs"])
+        selected["vulns"], selected["mbss"], selected["cs"] = workflow.choose_servers(
+            selected["vulns"], selected["mbss"], selected["cs"], which)
         context = workflow.build_context(application, selected["vulns"], selected["mbss"], selected["cs"])
         if not context["per_server"]:
-            st.info("This application has no pending work for the selected checks.")
+            st.info("This application has no pending work for the selected checks." if which == "all" else
+                    f"No server of this application matches “{workflow.SERVER_CHOICES[which]}” for the selected "
+                    "checks.")
             return
+        if which != "all":
+            st.caption(f"Planning {len(context['per_server']):,} of the {len(everyone):,} servers with pending work: "
+                       f"{workflow.SERVER_CHOICES[which].lower()}. Every open item on those servers is included.")
         counts = _wave_controls(context, policies)
 
     work = pd.DataFrame([{"Environment": environment, "Work": workflow.BUNDLES[bundle], "Servers": numbers["servers"],
@@ -201,7 +229,7 @@ def render() -> None:
             st.caption(f"{context['assumed_production']} server(s) have no confirmed environment and are treated as production.")
 
     wave_key = f"{counts[env.DEV]}+{counts[env.PROD]}"
-    plan_key = f"plan::{application}::{'|'.join(sorted(include))}::{wave_key}"
+    plan_key = f"plan::{application}::{'|'.join(sorted(include))}::{wave_key}::{which}::{chosen.source}"
     draft = workflow.draft_plan(context, calendar, policies, counts=counts)
     # A refined plan is kept only for the servers, the waves and the day it was made for: a change of scope,
     # a new report or a new day brings back the draft, so an old plan with past windows is never shown.
@@ -232,7 +260,7 @@ def render() -> None:
 
     # Approving keeps this plan for the session: the email for the application then carries it as the
     # approved schedule. Until then the email only recommends windows.
-    approval = handoff.approved(application, context, calendar.now())
+    approval = handoff.approved(application, pending, calendar.now())
     if third.button("Withdraw approval" if approval else "Approve this schedule", key="s_approve", width="stretch",
                     icon=":material/undo:" if approval else ":material/task_alt:",
                     help="An approved schedule is what the email for this application shows. It stays approved "
@@ -240,7 +268,8 @@ def render() -> None:
         if approval:
             handoff.withdraw(application)
         else:
-            handoff.approve(application, plan, context, calendar.now())
+            handoff.approve(application, plan, calendar.now(),
+                            covers="" if which == "all" else workflow.SERVER_CHOICES[which].lower())
         st.rerun()
     if fourth.button("Email this schedule", key="s_to_email", icon=":material/mail:", width="stretch",
                      disabled=not handoff.can_open("email"),
@@ -248,8 +277,8 @@ def render() -> None:
         handoff.open_email(application)
     if approval:
         if not handoff.same_plan(approval["plan"], plan):
-            st.warning(f"The schedule approved by {approval['by']} is a different one (other waves, checks or an "
-                       "AI refinement). The email uses the approved one; approve again to replace it.",
+            st.warning(f"The schedule approved by {approval['by']} is a different one (other servers, waves, "
+                       "checks or an AI refinement). The email uses the approved one; approve again to replace it.",
                        icon=":material/warning:")
         else:
             st.success(f"Approved by {approval['by']} on {approval['at']:%a %d %b %H:%M}. The email for "

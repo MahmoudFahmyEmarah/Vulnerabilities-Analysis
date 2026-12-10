@@ -130,8 +130,12 @@ def render() -> None:
         columns = [c for c in ("Device Name", "Host Name", "Applications", "Server Role", "Platform", "Environment")
                    if c in cs]
         table = cs[columns + state_columns + ["Gaps"]].rename(columns={c: c.removesuffix(" State") for c in state_columns})
+        table["Reboot"] = "No"
         if only_gaps:
             table = table[table["Gaps"] > 0]
+        st.caption("Reboot is No on every row: onboarding a control installs an agent or changes a setting. A "
+                   "reboot that a server's vulnerabilities or failed MBSS checks need is shown on the Application "
+                   "view page.")
         components.capped_table(table.sort_values("Gaps", ascending=False), "c_servers", "cs_controls_by_server.csv",
                                 height=380)
 

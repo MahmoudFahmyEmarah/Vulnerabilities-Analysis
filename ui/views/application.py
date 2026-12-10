@@ -7,9 +7,9 @@ import pandas as pd
 import streamlit as st
 
 import settings
-from tools import environment as env, grouping
+from tools import app_inventory, auth, environment as env, grouping, reboot
 from tools.saudi_calendar import SaudiCalendar
-from ui import charts, components, handoff, state, theme
+from ui import account, app_scope, charts, components, handoff, state, theme
 from ui.views import schedule as schedule_view
 from workflows import recommend
 from workflows import schedule as workflow
@@ -169,7 +169,9 @@ def _server_detail(address: str, summary: pd.Series, vulns: pd.DataFrame, mbss: 
                       (f"{int(summary['Past SLA']):,} past SLA", "red" if summary["Past SLA"] else "gray"),
                       (f"{int(summary['MBSS failed']):,} failed MBSS checks", "gray"),
                       (f"{int(summary['CS gaps']):,} CS gaps", "red" if summary["CS gaps"] else "gray"),
-                      (summary["Restart"], _RESTART_TONE.get(summary["Restart"], "gray"))])
+                      components.reboot_badge(summary["Reboot"] == reboot.YES)])
+        if summary["Reboot because"]:
+            st.caption(f"**Reboot.** {summary['Reboot because']}.")
 
         theme.title("Vulnerabilities by kind of fix", "Each row is one piece of work on this server.")
         if found.empty:
@@ -225,7 +227,8 @@ def _tab_servers(application: str, vulns: pd.DataFrame, mbss: pd.DataFrame, cs: 
         servers, f"a_servers::{application}", f"servers_{_slug(application)}.csv", height=min(460, 38 + 35 * len(servers)),
         on_select="rerun", selection_mode="single-row",
         column_config={"Kinds of findings": st.column_config.TextColumn(width="large"),
-                       "MBSS families": st.column_config.TextColumn(width="large")})
+                       "MBSS families": st.column_config.TextColumn(width="large"),
+                       "Reboot": st.column_config.TextColumn(help=components.REBOOT_HELP)})
     picked = components.selected_row(event)
     if picked is not None and picked < len(servers):
         row = servers.iloc[picked]
@@ -287,11 +290,16 @@ def _tab_groups(application: str, vulns: pd.DataFrame, mbss: pd.DataFrame, cs: p
 
 def _tab_schedule(application: str, vulns: pd.DataFrame, mbss: pd.DataFrame, cs: pd.DataFrame, policies: dict,
                   calendar: SaudiCalendar) -> None:
-    context, _, plan = workflow.recommended_plan(application, vulns, mbss, cs, calendar, policies)
+    if st.session_state.get("a_servers") not in workflow.SERVER_CHOICES:
+        st.session_state["a_servers"] = "all"
+    which = st.segmented_control("Servers to plan", list(workflow.SERVER_CHOICES), key="a_servers",
+                                 format_func=workflow.SERVER_CHOICES.get) or "all"
+    context, _, plan = workflow.recommended_plan(application, vulns, mbss, cs, calendar, policies, which=which)
     if plan is None:
-        st.info("This application has no pending work to schedule.")
+        st.info("This application has no pending work to schedule." if which == "all" else
+                f"No server of this application matches “{workflow.SERVER_CHOICES[which]}”.")
         return
-    approval = handoff.approved(application, context, calendar.now())
+    approval = handoff.approved(application, workflow.pending_servers(vulns, mbss, cs), calendar.now())
     shown = approval["plan"] if approval else plan
     if approval:
         st.success(f"Approved by {approval['by']} on {_when(approval['at'])}. The email for this application "
@@ -323,6 +331,136 @@ def _tab_schedule(application: str, vulns: pd.DataFrame, mbss: pd.DataFrame, cs:
             st.markdown(f"- {risk}")
 
 
+# ------------------------------------------------------- the application's own server list ----
+def _read_upload(application: str) -> tuple[pd.DataFrame | None, list[str]]:
+    """The server list the user is offering: an uploaded sheet, or pasted addresses."""
+    left, right = st.columns(2)
+    uploaded = left.file_uploader("Upload the server list (.xlsx or .csv)", type=["xlsx", "xlsm", "csv"],
+                                  key=f"a_inventory_file::{application}",
+                                  help="One row per server. It needs a column of IP addresses; columns named Host "
+                                       "name, Environment (production or development) and Role are read too.")
+    pasted = right.text_area("or paste the server addresses", key=f"a_inventory_text::{application}", height=110,
+                             placeholder="One address per line, or any text that contains them")
+    left.download_button("Download a template", app_inventory.template(), file_name="application_inventory_template.csv",
+                         mime="text/csv", key=f"a_inventory_template::{application}")
+    try:
+        if uploaded is not None:
+            return app_inventory.parse_upload(uploaded.getvalue(), uploaded.name)
+        if pasted and pasted.strip():
+            return app_inventory.parse_text(pasted)
+    except app_inventory.InventoryError as error:
+        st.error(str(error))
+    return None, []
+
+
+def _inventory_panel(application: str, chosen: app_scope.Scope) -> None:
+    """Upload, review and remove the application's own server list; admins confirm rows that wait."""
+    stored = app_inventory.servers_of(application, active_only=False)
+    title = (f"Application server inventory · {len(chosen.listed):,} server(s) stored" if chosen.has_inventory
+             else "Application server inventory · none stored yet")
+    with st.expander(title, icon=":material/inventory_2:", expanded=bool(st.session_state.pop("a_inventory_open", False))):
+        st.caption("When the reports file a server under the wrong application, leave one out or still list one "
+                   "that has left, upload this application's own server list here. It is stored in "
+                   f"{app_inventory.inventory_file().name} and stays the reference until it is replaced. Then choose "
+                   "above, under Servers from, whether this application's servers come from the report, from this "
+                   "inventory or from both.")
+        message = st.session_state.pop("a_inventory_message", None)
+        if message:
+            st.success(message, icon=":material/check_circle:")
+
+        if chosen.has_inventory:
+            compared = chosen.comparison
+            theme.badges([(f"In the report and the inventory: {len(compared['both']):,}", "solid"),
+                          (f"In the inventory only: {len(compared['inventory_only']):,}", "orange"),
+                          (f"In the report only: {len(compared['report_only']):,}", "gray")])
+            st.caption("**Inventory only**: the reports file these servers under another application, or do not "
+                       "list them. **Report only**: the reports file them under this application, the inventory "
+                       "does not list them.")
+            latest = stored.iloc[-1]
+            listing = chosen.listed.assign(**{app_scope.LISTED_IN: chosen.listed["IP"].map(chosen.listed_in)})
+            st.dataframe(listing[["IP", "Host name", "Environment", "Role", app_scope.LISTED_IN]], hide_index=True,
+                         height=min(260, 38 + 35 * len(listing)))
+            if compared["report_only"]:
+                with st.expander(f"The {len(compared['report_only']):,} server(s) only the report lists"):
+                    st.code(", ".join(compared["report_only"]), language=None, wrap_lines=True)
+            st.caption(f"Stored by {latest['Uploaded by']} on {latest['Uploaded at']}.")
+
+        if not chosen.waiting.empty:
+            count = len(chosen.waiting)
+            st.warning(f"{count:,} server(s) wait for an admin. The reports file them under another application, "
+                       "so they count only after an admin confirms they belong to this one.",
+                       icon=":material/hourglass_top:")
+            st.dataframe(chosen.waiting[["IP", "Host name", "Uploaded by", "Uploaded at"]], hide_index=True,
+                         height=min(220, 38 + 35 * count))
+            if account.is_admin() or not auth.enabled():
+                yes, no, _ = st.columns([1.3, 1.3, 4])
+                if yes.button("Confirm them", type="primary", key=f"a_inventory_confirm::{application}", width="stretch"):
+                    done = app_inventory.confirm(application, chosen.waiting["IP"], account.name() or "admin")
+                    auth.audit("application inventory confirmed", account.name(), application=application, servers=done)
+                    st.session_state.update(a_inventory_message=f"{done:,} server(s) confirmed.", a_inventory_open=True)
+                    st.rerun()
+                if no.button("Reject them", key=f"a_inventory_reject::{application}", width="stretch"):
+                    done = app_inventory.reject(application, chosen.waiting["IP"])
+                    auth.audit("application inventory rejected", account.name(), application=application, servers=done)
+                    st.session_state.update(a_inventory_message=f"{done:,} server(s) removed from the inventory.",
+                                            a_inventory_open=True)
+                    st.rerun()
+
+        theme.title("Replace the inventory" if not stored.empty else "Add the inventory",
+                    "The new list replaces the stored one for this application.")
+        servers, notes = _read_upload(application)
+        if servers is not None:
+            for note in notes:
+                st.caption(f":material/info: {note}")
+            access = account.access()
+            known = app_scope.report_applications(state.everything())
+            waiting = app_inventory.needs_confirmation(servers, known, None if access is None else access["applications"])
+            elsewhere = [address for address in servers["IP"] if known.get(address) not in (None, application)]
+            unknown = [address for address in servers["IP"] if address not in known]
+            st.dataframe(servers, hide_index=True, height=min(240, 38 + 35 * len(servers)))
+            st.caption(f"{len(servers):,} server(s) read. Filed under another application in the reports: "
+                       f"{len(elsewhere):,}. Not in the loaded reports at all: {len(unknown):,}.")
+            if waiting:
+                st.warning(f"{len(waiting):,} of these servers belong, in the reports, to applications outside your "
+                           "account's limit. They are stored and wait for an admin to confirm them; the others "
+                           "count at once.", icon=":material/hourglass_top:")
+            if st.button(f"Save as the inventory of {application}", type="primary", icon=":material/save:",
+                         key=f"a_inventory_save::{application}"):
+                rows = app_inventory.save(application, servers, account.name() or "the dashboard user", waiting,
+                                          confirmed=access is None)
+                auth.audit("application inventory saved", account.name(), application=application, servers=len(rows),
+                           waiting=len(waiting))
+                active = len(rows) - len(waiting)
+                if active:
+                    app_scope.remember(application, app_scope.BOTH if app_scope.remembered(application) == app_scope.REPORT
+                                       else app_scope.remembered(application))
+                st.session_state.update(
+                    a_inventory_message=f"Saved {len(rows):,} server(s) as the inventory of {application}"
+                                        + (f"; {len(waiting):,} wait for an admin." if waiting else ".")
+                                        + (" Servers from is now set to Both." if active else ""),
+                    a_inventory_open=True)
+                for key in (f"a_inventory_text::{application}", f"a_source::{application}"):
+                    st.session_state.pop(key, None)
+                st.rerun()
+
+        if not stored.empty:
+            left, right, _ = st.columns([1.6, 1.6, 3])
+            left.download_button("Download the stored list", stored.to_csv(index=False).encode("utf-8-sig"),
+                                 file_name=f"inventory_{_slug(application)}.csv", mime="text/csv",
+                                 key=f"a_inventory_download::{application}", width="stretch")
+            with right.popover("Remove the inventory", icon=":material/delete:", width="stretch"):
+                st.write(f"Delete the stored server list of {application}? Its servers then come from the report "
+                         "again.")
+                if st.button("Yes, remove it", key=f"a_inventory_remove::{application}"):
+                    done = app_inventory.remove(application)
+                    auth.audit("application inventory removed", account.name(), application=application, servers=done)
+                    app_scope.remember(application, app_scope.REPORT)
+                    st.session_state.update(a_inventory_message=f"The inventory of {application} was removed.",
+                                            a_inventory_open=True)
+                    st.session_state.pop(f"a_source::{application}", None)
+                    st.rerun()
+
+
 # ------------------------------------------------------------------------- page ----
 def render() -> None:
     data = state.load()
@@ -341,6 +479,8 @@ def render() -> None:
     for message in data.errors.values():
         st.error(message)
     applications = _applications(vulns, mbss, cs, devices)
+    # an application that so far exists only as an uploaded inventory can be opened too
+    applications += [name for name in app_scope.applications_with_inventory() if name not in applications]
     if not applications:
         st.info("No application in this scope. Check the sidebar filters or add the reports on the Settings page.")
         return
@@ -348,18 +488,28 @@ def render() -> None:
         st.session_state.pop("a_app", None)
 
     with st.container(border=True):
-        one, two = st.columns([2, 2])
+        one, two, three = st.columns([2, 1.8, 2])
         application = one.selectbox("Application", applications, key="a_app",
                                     help="Applications with findings past SLA come first.")
-        app_vulns = grouping.with_groups(_part(vulns, application))
-        app_mbss = grouping.with_families(_part(mbss, application))
-        app_cs, app_devices = _part(cs, application), _part(devices, application)
+        source = app_scope.picker(two, application, app_scope.available(application), "a_source")
+        chosen = app_scope.scope(data, application, source, filtered=(vulns, mbss, cs, devices))
+        if not chosen.has_inventory:
+            two.caption("Servers come from the report. Upload this application's own server list below to "
+                        "choose.")
+        hostnames = {**hostnames, **chosen.hostnames}
+        app_vulns = grouping.with_groups(chosen.vulns)
+        app_mbss = grouping.with_families(chosen.mbss)
+        app_cs, app_devices = chosen.cs, chosen.devices
         servers = grouping.server_table(app_vulns, app_mbss, app_cs, app_devices, hostnames)
+        if chosen.has_inventory:
+            servers.insert(2, app_scope.LISTED_IN, servers["Server"].map(chosen.listed_in))
         whole = (app_vulns, app_mbss, app_cs)     # the schedule is always for the whole application
         search = pd.DataFrame({"Device Name": servers["Server"]})
-        keep = set(search.loc[components.server_filter(two, search, hostnames, "a_server"), "Device Name"])
+        keep = set(search.loc[components.server_filter(three, search, hostnames, "a_server"), "Device Name"])
+    _inventory_panel(application, chosen)
     if servers.empty:
-        st.info("This application has no server in the loaded reports.")
+        st.info("This application has no server in the loaded reports. Upload its server list above."
+                if not chosen.has_inventory else "No server of this application is in this scope.")
         return
     if len(keep) < len(servers):   # a server search narrows every part of the page
         servers = servers[servers["Server"].isin(keep)].reset_index(drop=True)
@@ -372,7 +522,7 @@ def render() -> None:
 
     production = int(servers["Environment"].eq(env.PROD).sum())
     breached = int(servers["Past SLA"].sum())
-    reboots = int(servers["Restart"].eq("Host reboot").sum())
+    reboots = int(servers["Reboot"].eq(reboot.YES).sum())
     groups = int(app_vulns[grouping.GROUP_KEY].nunique()) if not app_vulns.empty else 0
     families = int(app_mbss[grouping.FAMILY].nunique()) if not app_mbss.empty else 0
     theme.kpis([
@@ -386,7 +536,8 @@ def render() -> None:
          "sub": f"{families:,} control famil{'y' if families == 1 else 'ies'}" if families else "none failing"},
         {"label": "Servers with a CS gap", "value": theme.number(int(servers["CS gaps"].gt(0).sum())),
          "sub": f"{int(servers['CS gaps'].sum()):,} control(s) missing"},
-        {"label": "Need a restart", "value": theme.number(reboots), "sub": "server(s), to finish the fixes"},
+        {"label": "Need a reboot", "value": theme.number(reboots),
+         "sub": f"of {len(servers):,} server(s), to finish the fixes"},
     ])
 
     one, two, three = st.columns([1.3, 1.5, 3.2], vertical_alignment="center")
@@ -395,7 +546,7 @@ def render() -> None:
                   disabled=not pending or not handoff.can_open("schedule"),
                   help="Opens the Fix Schedule page with this application and a schedule already built from the "
                        "work on its servers."):
-        handoff.open_schedule(application)
+        handoff.open_schedule(application, st.session_state.get("a_servers", "all"))
     if two.button("Email this analysis", icon=":material/mail:", key="a_to_email", width="stretch",
                   disabled=not handoff.can_open("email"),
                   help="Opens the Email report page with this application: its findings by kind, server by server, "

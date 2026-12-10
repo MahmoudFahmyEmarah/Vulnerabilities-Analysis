@@ -172,6 +172,42 @@ The **Application view** page takes one application and shows it from the server
 
 *Plan the fixes* opens the Fix Schedule page with this application and a schedule already built. *Email this
 analysis* opens the Email report page with this application, its findings by kind, its servers and its schedule.
+
+### Does the fix need a reboot?
+
+Every vulnerability and every failed MBSS check carries a **Reboot** flag (Yes / No) with the reason, and every
+server one flag for all its fixes. The reports almost never say it in words, so the flag comes from what the fix
+is (`tools/reboot.py`):
+
+- **Vulnerabilities**: a kernel update, an operating system or hypervisor upgrade, a Windows update; a scan result
+  that lists the kernel or a package Red Hat's own `needs-restarting -r` treats as needing a reboot (glibc,
+  systemd, dbus, linux-firmware, microcode); the report's description or solution saying so in words; or a stored
+  AI recommendation for the finding that says a host reboot is needed.
+- **MBSS**: a separate partition that has to be created, SELinux that is disabled today, a boot-time setting, a
+  Windows setting that takes effect at start-up, or the baseline's remediation text saying so.
+- **CS controls**: no reboot (an agent is installed or a setting changed).
+
+Everything else is "No": at most a service restart. The flag is a filter and a column on the Vulnerabilities and
+MBSS pages, a column of the Application view's server table and of the Excel export, and it drives the schedule:
+*Servers to plan* on the Fix Schedule page plans all servers, only the servers that need a reboot, or only those
+that need none, and every wave lists the servers that reboot in it.
+
+### When the report's server list is wrong: an application's own inventory
+
+The reports sometimes file a server under the wrong application, leave one out or still list one that has left.
+On the Application view page, *Application server inventory* takes the application's own server list: an Excel
+or CSV sheet (a column of IP addresses; Host name, Environment and Role are read when present) or pasted
+addresses. It is stored in `reference/application_inventories.csv` (`config.yaml` →
+`app.application_inventories`), one file for all applications, and stays the reference until it is replaced.
+
+**Servers from** then decides, per application, where its servers come from: the **Report**, the **Application
+inventory** (whatever application the reports give those servers) or **Both**. The Application view, Fix Schedule
+and Email report pages share the choice. The panel also shows which servers both sources list and which only one
+does. An environment given in the inventory wins for those servers.
+
+A user whose account is limited to some applications can upload an inventory for them. A server the reports file
+under an application outside that limit is stored as *Waiting for an admin* and counts only after an admin
+confirms it on the same panel, so an upload cannot be used to read another application's findings.
 The grouping rules are in `tools/grouping.py`; a title no rule matches goes to its product, or to *Other
 findings*.
 
@@ -324,8 +360,8 @@ cml_app.py          launcher for a CML Application
 config.yaml         application settings
 agents/             model gateway (endpoints, OpenAI and Command A styles, failover) and the agents
 prompts/            system prompts, templates, few-shot examples, changelog
-tools/              report loaders, OS/application rules, fix groups, environment resolver, Saudi calendar,
-                    SSH runner
+tools/              report loaders, OS/application rules, fix groups, reboot flag, application inventories,
+                    environment resolver, Saudi calendar, SSH runner
 memory/             knowledge base (SQLite): stored recommendations and labels
 workflows/          recommendation flow, fix-schedule flow, Excel export, email report, Ansible files
 guardrails/         what may be sent to the model, checks on what comes back, change-window policy
@@ -346,7 +382,8 @@ canned answers; run `python -m evals.mock_llm` to demo the app without a real mo
 
 ## Data handling
 
-Report files, `.env`, the knowledge base, the cache and the environment mapping are in `.gitignore`.
+Report files, `.env`, the knowledge base, the cache, the environment mapping and the uploaded application
+inventories are in `.gitignore`.
 Only whitelisted finding fields are sent to the model; names of people never are, and IP addresses can be
 masked (`guardrails/policies.yaml` → `llm_input`).
 

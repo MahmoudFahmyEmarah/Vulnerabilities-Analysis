@@ -14,7 +14,7 @@ import streamlit as st
 import settings
 from tools import data_loader as dl, environment as env, history
 from tools.saudi_calendar import SaudiCalendar
-from ui import handoff, state, theme
+from ui import app_scope, handoff, state, theme
 from ui.views import overview
 from workflows import email_report as mail, export
 from workflows import schedule as schedule_workflow
@@ -139,10 +139,11 @@ def _application_parts(apps: list[str], frames: tuple[pd.DataFrame, ...], hostna
         if with_schedule:
             calendar = SaudiCalendar(policies)
             context, _, plan = schedule_workflow.recommended_plan(application, p_vulns, p_mbss, p_cs, calendar, policies)
-            approval = handoff.approved(application, context, calendar.now()) if plan else None
+            approval = handoff.approved(application, set(context["per_server"]), calendar.now()) if plan else None
             section = mail.schedule_section(approval["plan"] if approval else plan, context, policies,
                                             approved_by=approval["by"] if approval else "",
-                                            approved_at=approval["at"] if approval else None, servers=servers)
+                                            approved_at=approval["at"] if approval else None, servers=servers,
+                                            covers=approval.get("covers", "") if approval else "")
             left, right = st.columns([3, 1.2], vertical_alignment="center")
             if section is None:
                 left.caption("Nothing is pending for this application, so there is no schedule to add.")
@@ -206,6 +207,15 @@ def render() -> None:
             return frame[frame["Applications"].isin(apps)] if not frame.empty else frame
 
         frames = (part(vulns), part(mbss), part(cs), part(devices))
+        source, extra_names = app_scope.REPORT, {}
+        if len(apps) == 1:   # one application: its servers can come from its own uploaded inventory
+            picked_source = app_scope.picker(st, apps[0], app_scope.available(apps[0]), "e_source")
+            chosen = app_scope.scope(data, apps[0], picked_source, filtered=(vulns, mbss, cs, devices))
+            source, extra_names = chosen.source, chosen.hostnames
+            if source != app_scope.REPORT:
+                frames = (chosen.vulns, chosen.mbss, chosen.cs, chosen.devices)
+                st.caption(f"Servers from: {app_scope.LABELS[source].lower()} ({len(chosen.listed):,} server(s) in "
+                           "the stored inventory).")
         p_vulns, p_mbss, p_cs, p_devices = frames
         breached = int((p_vulns["SLA Status"] == "Breached").sum()) if not p_vulns.empty else 0
         theme.kpis([
@@ -221,8 +231,11 @@ def render() -> None:
         ])
 
     scope = _scope_label(picked, apps)
+    if source != app_scope.REPORT:
+        scope += " · servers from " + ("its inventory" if source == app_scope.INVENTORY else "the report and its inventory")
     now = datetime.now(ZoneInfo(timezone))
-    analysis, plan_section = _application_parts(apps, frames, state.hostnames(data), policies, mail_config, now)
+    analysis, plan_section = _application_parts(apps, frames, {**state.hostnames(data), **extra_names}, policies,
+                                                mail_config, now)
     report_dates = {
         "Vulnerability report as of": state.as_of(data.vulns, "Last Scan Date Time"),
         "MBSS report as of": state.as_of(data.mbss, "Evaluation Date"),
@@ -233,7 +246,8 @@ def render() -> None:
     book_options = {"scope": scope, "report_dates": report_dates, "timezone": timezone,
                     "due_soon_days": int(config["sla_due_soon_days"]), "staff_columns": staff_columns,
                     "changes": changes}
-    key = (tuple(apps), scope, _file_key(data), len(p_devices), int((p_devices["Environment"] == env.PROD).sum()))
+    key = (tuple(apps), scope, _file_key(data), len(p_devices), int((p_devices["Environment"] == env.PROD).sum()),
+           len(p_vulns), len(p_mbss))
 
     with st.container(border=True):
         theme.title("Message")

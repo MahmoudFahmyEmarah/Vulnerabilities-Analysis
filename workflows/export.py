@@ -57,9 +57,11 @@ CONTROL_COLORS = ["3A1780", "6A3FC4", "9C7FE0", "EB6834", "C98500", "D03B3B"]
 # (Results, Description, Posture Evidence) and free-text comments are left out on purpose.
 _PLACE = ["Platform", "Applications", "Report Application", "Device Name", "Host Name", "Environment", "Env Source"]
 VULN_COLUMNS = _PLACE + ["Severity", "SLA Status", "Ageing in Days", "SLA Days", "SLA Remaining Days", "Title",
-                         "Qualys ID", "Topic", "OS Family", "Operating System", "Port Number", "Related CVEs",
+                         "Qualys ID", "Topic", "Reboot", "Reboot Reason", "OS Family", "Operating System",
+                         "Port Number", "Related CVEs",
                          "Zero day", "Date First Found", "Date Last Found", "Last Scan Date Time", "Solution"]
-MBSS_COLUMNS = _PLACE + ["Criticality", "OS Family", "Qualys Control ID", "Control Description", "Policy ID",
+MBSS_COLUMNS = _PLACE + ["Criticality", "Reboot", "Reboot Reason", "OS Family", "Qualys Control ID",
+                         "Control Description", "Policy ID",
                          "Days Failing", "Posture Modified Date", "Evaluation Date", "Last Compliance Scan Date Time",
                          "Remediation"]
 CS_COLUMNS = _PLACE + ["Gaps", "Controls with a gap"] + [f"{control} State" for control in CS_CONTROLS]
