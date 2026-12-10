@@ -11,7 +11,7 @@ import streamlit as st
 
 import settings
 from memory.knowledge_base import KnowledgeBase
-from tools import classifier, data_loader as dl, environment as env, groups, history, inventory as inv
+from tools import classifier, data_loader as dl, environment as env, groups, history, inventory as inv, reboot
 from ui import account
 
 
@@ -122,7 +122,12 @@ def _enrich(signatures: tuple, overrides_sig: tuple, server_sig: tuple, config_s
             vulns[column] = topics[column]
         os_names = {name: classifier.os_family(name) for name in vulns["Operating System"].dropna().unique()}
         vulns["OS Family"] = vulns["Operating System"].map(os_names).fillna("Other / unknown")
-    return Data(vulns, with_environment(frames[dl.MBSS]), with_environment(frames[dl.CS]), devices, files, errors,
+    # Does the fix need a reboot? (tools/reboot). Stored AI answers that say "host reboot" are one of the signals.
+    said = KnowledgeBase().host_restart_keys()
+    vulns = reboot.with_flags(vulns, "vulnerabilities", said.get("vulnerability", ()))
+    mbss = reboot.with_flags(with_environment(frames[dl.MBSS]), "mbss",
+                             {key.split(": ", 1)[-1] for key in said.get("mbss", ())})
+    return Data(vulns, mbss, with_environment(frames[dl.CS]), devices, files, errors,
                 team_ips, inventory, frozenset(inventory["IP"]))
 
 
@@ -134,7 +139,8 @@ def _labels_sig() -> str:
     """Fingerprint of the stored OS / application labels: changes when a label is added or changed, not only
     when their number does, so a relabelled title refreshes the cached data."""
     kb = KnowledgeBase()
-    labels = sorted(kb.topic_labels().items()), sorted(kb.topic_label_sources().items())
+    labels = (sorted(kb.topic_labels().items()), sorted(kb.topic_label_sources().items()),
+              sorted((kind, sorted(keys)) for kind, keys in kb.host_restart_keys().items()))   # feeds the Reboot flag
     return hashlib.sha1(repr(labels).encode("utf-8")).hexdigest()
 
 
@@ -150,6 +156,20 @@ def use_newest_files(kinds) -> None:
     st.session_state[_NEXT_PICKS] = {kind: found[kind][0].name for kind in kinds if found[kind]}
 
 
+def _arguments() -> tuple:
+    """What the enriched data depends on: the chosen report files and everything that shapes them."""
+    found = dl.discover_files(settings.data_dir())   # newest report date first
+    chosen = []
+    for kind in (dl.VULN, dl.MBSS, dl.CS):
+        picked = st.session_state.get(f"file::{kind}")
+        options = found[kind]
+        path = next((p for p in options if p.name == picked), options[0] if options else None)
+        chosen.append(_signature(path))
+    return (tuple(chosen), _file_sig(settings.overrides_file()), _file_sig(settings.server_list_file()),
+            _file_sig(settings.CONFIG_FILE) + _file_sig(settings.POLICIES_FILE), _labels_sig(),
+            _file_sig(settings.inventory_file()) if settings.inventory_file() else ())
+
+
 def load() -> Data:
     """Return the enriched data, reading the Excel files only when something changed."""
     # A file pick the Settings page changed after its selectbox was drawn (see use_newest_files). Set here,
@@ -157,21 +177,22 @@ def load() -> Data:
     for kind, name in st.session_state.pop(_NEXT_PICKS, {}).items():
         st.session_state[f"file::{kind}"] = name
     with st.spinner("Reading the reports. The first read of a new file takes about half a minute."):
-        found = dl.discover_files(settings.data_dir())   # newest report date first
-        chosen = []
-        for kind in (dl.VULN, dl.MBSS, dl.CS):
-            picked = st.session_state.get(f"file::{kind}")
-            options = found[kind]
-            path = next((p for p in options if p.name == picked), options[0] if options else None)
-            chosen.append(_signature(path))
-        arguments = (tuple(chosen), _file_sig(settings.overrides_file()), _file_sig(settings.server_list_file()),
-                     _file_sig(settings.CONFIG_FILE) + _file_sig(settings.POLICIES_FILE), _labels_sig(),
-                     _file_sig(settings.inventory_file()) if settings.inventory_file() else ())
+        arguments = _arguments()
         data = _enrich(*arguments)
     access = account.access()
     if access is None:
         return data
     return _limited(arguments, tuple(sorted(access["applications"])))
+
+
+def everything() -> Data:
+    """The data without the signed-in user's application limit.
+
+    Only ui/app_scope uses it, to read the servers of an application's own inventory: a server the reports
+    file under another application belongs to the application whose confirmed inventory lists it. Nothing
+    else may show rows from here to a limited user.
+    """
+    return _enrich(*_arguments())
 
 
 @st.cache_resource(show_spinner=False, max_entries=12)

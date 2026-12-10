@@ -5,10 +5,12 @@ import pandas as pd
 import streamlit as st
 
 from guardrails.input_checks import strip_html
+from tools import reboot
 from ui import charts, components, state, theme
 from workflows import recommend
 
-ROW_COLUMNS = ["Platform", "Applications", "Server Role", "Device Name", "Environment", "Criticality", "OS Family",
+ROW_COLUMNS = ["Platform", "Applications", "Server Role", "Device Name", "Environment", "Criticality", "Reboot",
+               "OS Family",
                "Control Description", "Qualys Control ID", "Days Failing", "MBSS Score", "Evaluation Date", "Report Application"]
 FAILING_BUCKETS = [(-1, 30, "0–30"), (30, 90, "31–90"), (90, 180, "91–180"), (180, 365, "181–365"),
                    (365, 10**6, "Over 365")]
@@ -20,10 +22,11 @@ def _page_filters(frame: pd.DataFrame, hostnames: dict[str, str]) -> pd.DataFram
         levels = one.pills("Criticality", [s for s in charts.SEVERITY_ORDER if s in set(frame["Criticality"])],
                            selection_mode="multi", key="m_criticality")
         family = two.pills("Baseline", sorted(frame["OS Family"].dropna().unique()), key="m_os")
-        three, four = st.columns(2)
+        three, four, five = st.columns([2, 2, 1.4])
         search = three.text_input("Search control", key="m_search", placeholder="e.g. sshd, audit, password")
         on_server = components.server_filter(four, frame, hostnames, "m_server")
-    mask = on_server.copy()
+        needs = components.reboot_filter(five, frame, "m_reboot")
+    mask = on_server & needs
     if levels:
         mask &= frame["Criticality"].isin(levels)
     if family:
@@ -34,8 +37,10 @@ def _page_filters(frame: pd.DataFrame, hostnames: dict[str, str]) -> pd.DataFram
 
 
 def _grouped(frame: pd.DataFrame) -> pd.DataFrame:
-    grouped = frame.groupby(["Qualys Control ID", "Control Description"], sort=False, dropna=False).agg(
+    grouped = frame.assign(_reboot=frame[reboot.REBOOT].eq(reboot.YES)).groupby(
+        ["Qualys Control ID", "Control Description"], sort=False, dropna=False).agg(
         Criticality=("Criticality", "first"),
+        Reboot=("_reboot", "max"),
         Baseline=("OS Family", "first"),
         Servers=("Device Name", "nunique"),
         Applications=("Applications", "nunique"),
@@ -44,7 +49,9 @@ def _grouped(frame: pd.DataFrame) -> pd.DataFrame:
     rank = {name: index for index, name in enumerate(charts.SEVERITY_ORDER)}
     grouped["_rank"] = grouped["Criticality"].map(rank).fillna(9)
     grouped = grouped.sort_values(["_rank", "Servers"], ascending=[True, False]).drop(columns="_rank")
-    return grouped[["Control", "Criticality", "Baseline", "Servers", "Applications", "Median days failing", "Control ID"]]
+    grouped["Reboot"] = grouped["Reboot"].map({True: reboot.YES, False: reboot.NO})
+    return grouped[["Control", "Criticality", "Reboot", "Baseline", "Servers", "Applications", "Median days failing",
+                    "Control ID"]]
 
 
 def _detail(frame: pd.DataFrame, control_id: str, control: str) -> None:
@@ -53,9 +60,14 @@ def _detail(frame: pd.DataFrame, control_id: str, control: str) -> None:
     with st.container(border=True):
         theme.title("Selected control")
         st.markdown(f"#### {control}")
+        rebooting = rows[rows[reboot.REBOOT] == reboot.YES]
         theme.badges([(str(first["Criticality"]), "solid"), (f"{first['OS Family']} baseline", ""),
                       (f"{rows['Device Name'].nunique():,} servers", "gray"),
-                      (f"Qualys control {control_id}", "gray")])
+                      (f"Qualys control {control_id}", "gray"), components.reboot_badge(not rebooting.empty)])
+        if not rebooting.empty:
+            on = rebooting["Device Name"].nunique()
+            st.caption(f"**Reboot.** {rebooting[reboot.REASON].value_counts().index[0]}"
+                       + ("." if on == rows["Device Name"].nunique() else f", on {on:,} of the affected servers."))
         left, right = st.columns([1, 1])
         with left:
             with st.expander("Why it matters", expanded=True):
@@ -88,8 +100,10 @@ def _tab_servers(frame: pd.DataFrame) -> None:
     servers = flags.groupby(["Device Name", "Applications", "Platform", "Environment", "OS Family"], dropna=False).agg(
         **{"Failed checks": ("Control Description", "size"), "Critical": ("_critical", "sum"), "High": ("_high", "sum"),
            "Longest failing (days)": ("Days Failing", "max")}).reset_index()
+    servers = components.with_server_reboot(servers, pd.DataFrame(), frame)
+    st.caption("Reboot says whether closing any of the server's failed checks ends in a reboot, and why.")
     components.capped_table(servers.sort_values("Critical", ascending=False), "m_servers", "mbss_by_server.csv",
-                            height=420)
+                            height=420, column_config={"Reboot": st.column_config.TextColumn(help=components.REBOOT_HELP)})
 
 
 def _tab_rows(frame: pd.DataFrame) -> None:
@@ -130,6 +144,9 @@ def render() -> None:
         {"label": "Servers affected", "value": theme.number(servers),
          "sub": f"{len(frame) / servers:.0f} failed checks per server on average"},
         {"label": "Applications", "value": theme.number(frame["Applications"].nunique()), "sub": "with failed checks"},
+        {"label": "Servers to reboot",
+         "value": theme.number(frame.loc[frame[reboot.REBOOT] == reboot.YES, "Device Name"].nunique()),
+         "sub": "closing a check on them ends in a reboot"},
         {"label": "Median days failing", "value": theme.number(frame["Days Failing"].median()),
          "sub": "since the posture last changed"},
     ])

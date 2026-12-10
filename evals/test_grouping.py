@@ -220,9 +220,10 @@ def test_server_table_shows_each_check_per_server(vulns, mbss, cs):
     assert busy["Host name"] == "cache-prod-1" and busy["Environment"] == PROD
     assert busy[["Vulnerabilities", "Past SLA", "Fix groups", "MBSS failed", "CS gaps"]].tolist() == [5, 2, 4, 3, 2]
     assert busy["Kinds of findings"].startswith("Linux kernel updates 2") and "1 more" in busy["Kinds of findings"]
-    assert busy["CS controls missing"] == "EDR, PAM" and busy["Restart"] == "Host reboot"
+    assert busy["CS controls missing"] == "EDR, PAM" and busy["Reboot"] == "Yes"
+    assert busy["Reboot because"] == "Kernel update"
     clean = table.loc["10.0.1.3"]                                   # in the application, nothing open on it
-    assert clean[["Vulnerabilities", "MBSS failed", "CS gaps"]].tolist() == [0, 0, 0] and clean["Restart"] == "–"
+    assert clean[["Vulnerabilities", "MBSS failed", "CS gaps"]].tolist() == [0, 0, 0] and clean["Reboot"] == "No"
     assert table.index[0] == "10.0.1.1"                             # most past SLA first
     assert grouping.server_packages(vulns[vulns["Device Name"] == "10.0.0.1"]).set_index("Package").loc[
         "kernel"].tolist() == ["4.18.0-553.5", "4.18.0-553.10"]

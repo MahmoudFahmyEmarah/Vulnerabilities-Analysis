@@ -19,6 +19,7 @@ from typing import Any, Iterable
 import pandas as pd
 
 from guardrails.input_checks import strip_html
+from tools import reboot
 from tools.data_loader import CS_CONTROLS, SEVERITY_ORDER
 
 HOST, SERVICE, NONE = "host", "service", "none"
@@ -182,9 +183,12 @@ def fix_text(key: str, label: str = "") -> str:
 
 
 def with_groups(vulns: pd.DataFrame) -> pd.DataFrame:
-    """The vulnerability rows with Fix Group, Fix Group Key and Restart columns (computed once per title)."""
+    """The vulnerability rows with Fix Group, Fix Group Key and Restart columns (computed once per title),
+    and the Reboot flag of tools/reboot. Restart is "host" wherever the flag says a reboot is needed, so a
+    package update that turns out to include the kernel counts as a reboot too."""
     if vulns.empty or GROUP in vulns.columns:
         return vulns
+    vulns = reboot.with_flags(vulns, "vulnerabilities")
     kinds = {title: kind_of(title) for title in vulns["Title"].dropna().unique()}
     labels: dict[str, str] = {}
     for key, label, _ in kinds.values():            # one spelling per group ("Apache Zookeeper" / "ZooKeeper")
@@ -193,7 +197,8 @@ def with_groups(vulns: pd.DataFrame) -> pd.DataFrame:
     return vulns.assign(**{
         GROUP_KEY: titles.map({title: key for title, (key, _, _) in kinds.items()}).fillna("other"),
         GROUP: titles.map({title: labels[key] for title, (key, _, _) in kinds.items()}).fillna(OTHER),
-        RESTART: titles.map({title: restart for title, (_, _, restart) in kinds.items()}).fillna(SERVICE),
+        RESTART: titles.map({title: restart for title, (_, _, restart) in kinds.items()}).fillna(SERVICE)
+                       .where(vulns[reboot.REBOOT].ne(reboot.YES), HOST),
     })
 
 
@@ -317,9 +322,10 @@ def family_fix(family: str) -> str:
 
 
 def with_families(mbss: pd.DataFrame) -> pd.DataFrame:
-    """The failed MBSS checks with a Control Family column."""
+    """The failed MBSS checks with a Control Family column and the Reboot flag of tools/reboot."""
     if mbss.empty or FAMILY in mbss.columns:
         return mbss
+    mbss = reboot.with_flags(mbss, "mbss")
     os_column = mbss["OS Family"].astype("string").fillna("") if "OS Family" in mbss else pd.Series("", index=mbss.index)
     pairs = pd.DataFrame({"d": mbss["Control Description"].astype("string").fillna(""), "o": os_column})
     known = {(d, o): control_family(d, o) for d, o in pairs.drop_duplicates().itertuples(index=False)}
@@ -328,7 +334,8 @@ def with_families(mbss: pd.DataFrame) -> pd.DataFrame:
 
 def mbss_groups(mbss: pd.DataFrame) -> pd.DataFrame:
     """One row per control family, the family that fails on most servers first."""
-    columns = ["Group", "Failed checks", "Controls", "Servers", "Worst criticality", "Longest failing (days)"]
+    columns = ["Group", "Failed checks", "Controls", "Servers", "Servers to reboot", "Worst criticality",
+               "Longest failing (days)"]
     if mbss.empty:
         return pd.DataFrame(columns=columns)
     frame = with_families(mbss)
@@ -337,6 +344,7 @@ def mbss_groups(mbss: pd.DataFrame) -> pd.DataFrame:
         rows.append({
             "Group": family, "Failed checks": len(part), "Controls": int(part["Control Description"].nunique()),
             "Servers": int(part["Device Name"].nunique()),
+            "Servers to reboot": int(part.loc[part[reboot.REBOOT] == reboot.YES, "Device Name"].nunique()),
             "Worst criticality": _worst(part["Criticality"], SEVERITY_ORDER) if "Criticality" in part else "Unknown",
             "Longest failing (days)": int(part["Days Failing"].max()) if "Days Failing" in part else 0,
         })
@@ -397,7 +405,7 @@ def _kinds(frame: pd.DataFrame, column: str, limit: int) -> dict[str, str]:
 
 SERVER_COLUMNS = ["Server", "Host name", "Environment", "OS", "Vulnerabilities", "Past SLA", "Critical / High",
                   "Fix groups", "Kinds of findings", "MBSS failed", "MBSS families", "CS gaps", "CS controls missing",
-                  "Restart"]
+                  "Reboot", "Reboot because"]
 
 
 def server_table(vulns: pd.DataFrame, mbss: pd.DataFrame, cs: pd.DataFrame, devices: pd.DataFrame | None = None,
@@ -433,23 +441,18 @@ def server_table(vulns: pd.DataFrame, mbss: pd.DataFrame, cs: pd.DataFrame, devi
     if vulns.empty:
         for name in ("Vulnerabilities", "Past SLA", "Critical / High", "Fix groups"):
             table[name] = 0
-        table["Kinds of findings"], table["Restart"] = "", "–"
+        table["Kinds of findings"] = ""
     else:
         flags = vulns.assign(
             _late=vulns["SLA Status"].eq("Breached") if "SLA Status" in vulns else False,
-            _high=vulns["Severity"].isin(["Critical", "High"]),
-            _restart=vulns[RESTART].map(_RESTART_RANK).fillna(_RESTART_RANK[SERVICE]))
+            _high=vulns["Severity"].isin(["Critical", "High"]))
         per_server = flags.groupby("Device Name", sort=False).agg(
-            n=("Title", "size"), late=("_late", "sum"), high=("_high", "sum"), groups=(GROUP_KEY, "nunique"),
-            restart=("_restart", "min"))
+            n=("Title", "size"), late=("_late", "sum"), high=("_high", "sum"), groups=(GROUP_KEY, "nunique"))
         table["Vulnerabilities"] = column(per_server["n"])
         table["Past SLA"] = column(per_server["late"])
         table["Critical / High"] = column(per_server["high"])
         table["Fix groups"] = column(per_server["groups"])
         table["Kinds of findings"] = text(_kinds(vulns, GROUP, kinds))
-        by_rank = {rank: RESTART_LABEL[name] for name, rank in _RESTART_RANK.items()}
-        restart = per_server["restart"].map(by_rank).to_dict()
-        table["Restart"] = servers.map(lambda server: restart.get(server, "–"))
     if mbss.empty:
         table["MBSS failed"], table["MBSS families"] = 0, ""
     else:
@@ -458,6 +461,10 @@ def server_table(vulns: pd.DataFrame, mbss: pd.DataFrame, cs: pd.DataFrame, devi
     gaps = {} if cs.empty else {record["Device Name"]: cs_gap_names(record)
                                 for record in cs.drop_duplicates("Device Name").to_dict("records")}
     table["CS gaps"] = servers.map(lambda server: len(gaps.get(server, []))).astype(int)
+    # One flag per server, from its vulnerabilities and its failed MBSS checks (CS controls need no reboot).
+    why = reboot.server_flags(vulns, mbss).set_index("Device Name")["Reboot because"].to_dict()
+    table["Reboot"] = servers.map(lambda server: reboot.YES if server in why else reboot.NO)
+    table["Reboot because"] = text(why)
     table["CS controls missing"] = servers.map(lambda server: ", ".join(gaps.get(server, [])))
     for name in ("Environment", "OS"):
         table[name] = table[name].astype("object").where(table[name].notna(), "")

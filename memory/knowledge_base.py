@@ -94,6 +94,22 @@ class KnowledgeBase:
             db.execute("UPDATE recommendations SET feedback = ?, feedback_note = ? WHERE id = ?",
                        (feedback, note, recommendation_id))
 
+    def host_restart_keys(self) -> dict[str, set[str]]:
+        """Per check type, the finding keys whose stored answer says the host must reboot (disliked answers
+        left out). tools/reboot uses it as one of its signals."""
+        with self._connect() as db:
+            rows = db.execute("""SELECT check_type, finding_key, content FROM recommendations
+                                 WHERE COALESCE(feedback, '') != 'dislike'""").fetchall()
+        found: dict[str, set[str]] = {}
+        for row in rows:
+            try:
+                restart = json.loads(row["content"]).get("restart_required")
+            except (ValueError, AttributeError):
+                continue
+            if restart == "host":
+                found.setdefault(row["check_type"], set()).add(row["finding_key"])
+        return found
+
     def recommendations(self) -> pd.DataFrame:
         with self._connect() as db:
             return pd.read_sql_query(

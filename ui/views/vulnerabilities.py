@@ -6,13 +6,14 @@ import streamlit as st
 
 import settings
 from guardrails.input_checks import strip_html
-from tools import classifier
+from tools import classifier, reboot
 from ui import charts, components, state, theme
 from workflows import recommend
 
 AGE_BUCKETS = [(-1, 7, "0–7"), (7, 14, "8–14"), (14, 30, "15–30"), (30, 45, "31–45"), (45, 90, "46–90"),
                (90, 180, "91–180"), (180, 365, "181–365"), (365, 10**6, "Over 365")]
-ROW_COLUMNS = ["Applications", "Server Role", "Device Name", "Environment", "Title", "Severity", "Topic", "SLA Status",
+ROW_COLUMNS = ["Applications", "Server Role", "Device Name", "Environment", "Title", "Severity", "Topic", "Reboot",
+               "SLA Status",
                "Ageing in Days", "SLA Remaining Days", "Operating System", "Qualys Status", "Date First Found",
                "Related CVEs", "Report Application"]
 
@@ -24,10 +25,11 @@ def _page_filters(frame: pd.DataFrame, hostnames: dict[str, str]) -> pd.DataFram
                                selection_mode="multi", key="v_severity")
         statuses = two.pills("SLA status", charts.SLA_ORDER, selection_mode="multi", key="v_sla")
         topic = three.pills("Owner", [classifier.OS, classifier.APP], key="v_topic", help=_owner_help())
-        four, five = st.columns(2)
+        four, five, six = st.columns([2, 2, 1.4])
         search = four.text_input("Search title or CVE", key="v_search", placeholder="e.g. log4j, kernel, CVE-2026")
         on_server = components.server_filter(five, frame, hostnames, "v_server")
-    mask = on_server.copy()
+        needs = components.reboot_filter(six, frame, "v_reboot")
+    mask = on_server & needs
     if severities:
         mask &= frame["Severity"].isin(severities)
     if statuses:
@@ -44,10 +46,12 @@ def _page_filters(frame: pd.DataFrame, hostnames: dict[str, str]) -> pd.DataFram
 
 def _grouped(frame: pd.DataFrame) -> pd.DataFrame:
     rank = {name: index for index, name in enumerate(charts.SEVERITY_ORDER)}
-    flagged = frame.assign(_breached=frame["SLA Status"].eq("Breached"), _rank=frame["Severity"].map(rank).fillna(9))
+    flagged = frame.assign(_breached=frame["SLA Status"].eq("Breached"), _rank=frame["Severity"].map(rank).fillna(9),
+                           _reboot=frame[reboot.REBOOT].eq(reboot.YES))
     grouped = flagged.groupby("Title", sort=False).agg(
         _rank=("_rank", "min"),   # the same title can carry different severities per server: show the worst
         Owner=("Topic", "first"),
+        Reboot=("_reboot", "max"),   # on some servers the same update includes the kernel: any server counts
         Confidence=("Topic Confidence", "first"),
         Servers=("Device Name", "nunique"),
         Applications=("Applications", "nunique"),
@@ -56,6 +60,7 @@ def _grouped(frame: pd.DataFrame) -> pd.DataFrame:
            "OS": ("OS Family", lambda s: ", ".join(sorted(set(s))[:3]))},
     ).reset_index().rename(columns={"Title": "Finding"})
     grouped.insert(1, "Severity", grouped["_rank"].map(dict(enumerate(charts.SEVERITY_ORDER))).fillna("Unknown"))
+    grouped["Reboot"] = grouped["Reboot"].map({True: reboot.YES, False: reboot.NO})
     return grouped.sort_values(["_rank", "Past SLA", "Servers"], ascending=[True, False, False]).drop(columns="_rank")
 
 
@@ -132,10 +137,16 @@ def _detail(frame: pd.DataFrame, title: str) -> None:
         theme.title("Selected finding")
         st.markdown(f"#### {title}")
         worst = next((level for level in charts.SEVERITY_ORDER if level in set(rows["Severity"])), str(first["Severity"]))
+        rebooting = rows[rows[reboot.REBOOT] == reboot.YES]
         theme.badges([(worst, "solid"), (str(first["Topic"]), ""),
                       (f"{rows['Device Name'].nunique():,} servers", "gray"),
-                      (f"{int((rows['SLA Status'] == 'Breached').sum()):,} past SLA", "red")])
+                      (f"{int((rows['SLA Status'] == 'Breached').sum()):,} past SLA", "red"),
+                      components.reboot_badge(not rebooting.empty)])
         st.caption(_owner_reason(first))
+        if not rebooting.empty:
+            on = rebooting["Device Name"].nunique()
+            st.caption(f"**Reboot.** {rebooting[reboot.REASON].value_counts().index[0]}"
+                       + ("." if on == rows["Device Name"].nunique() else f", on {on:,} of the affected servers."))
         theme.facts([("Qualys ID", first.get("Qualys ID")),
                      ("Applications", ", ".join(sorted(rows["Applications"].dropna().unique()))),
                      ("Operating systems", ", ".join(sorted(rows["OS Family"].dropna().unique()))),
@@ -146,7 +157,8 @@ def _detail(frame: pd.DataFrame, title: str) -> None:
         theme.title("Affected servers", "Tick a server to see what the scanner found on it. "
                                         "Until then the oldest finding is shown.")
         columns = [c for c in ("Device Name", "Applications", "Server Role", "Environment", "Operating System",
-                               "Port Number", "Ageing in Days", "SLA Remaining Days", "SLA Status") if c in rows.columns]
+                               "Reboot", "Port Number", "Ageing in Days", "SLA Remaining Days", "SLA Status")
+                   if c in rows.columns]
         event = st.dataframe(rows[columns], hide_index=True, height=min(330, 38 + 35 * len(rows)),
                              on_select="rerun", selection_mode="single-row", key=f"v_servers_of::{title}")
         picked = components.selected_row(event)
@@ -191,6 +203,9 @@ def render() -> None:
          "sub": theme.percent(len(frame) - os_count, len(frame)) + " of findings"},
         {"label": "Servers affected", "value": theme.number(frame["Device Name"].nunique()),
          "sub": f"{frame['Applications'].nunique():,} applications"},
+        {"label": "Servers to reboot",
+         "value": theme.number(frame.loc[frame[reboot.REBOOT] == reboot.YES, "Device Name"].nunique()),
+         "sub": "a fix on them ends in a reboot"},
     ])
 
     one, two, three = st.columns(3)
@@ -240,8 +255,11 @@ def _tab_servers(frame: pd.DataFrame) -> None:
         **{"Open findings": ("Title", "size"), "Past SLA": ("_breached", "sum"),
            "High or critical": ("_high", "sum"), "OS issues": ("_os", "sum"),
            "Oldest (days)": ("Ageing in Days", "max")}).reset_index()
+    servers = components.with_server_reboot(servers, frame, pd.DataFrame())
+    st.caption("Reboot says whether any of the server's open vulnerabilities ends in a reboot, and why.")
     components.capped_table(servers.sort_values("Past SLA", ascending=False), "v_servers",
-                            "vulnerabilities_by_server.csv", height=420)
+                            "vulnerabilities_by_server.csv", height=420,
+                            column_config={"Reboot": st.column_config.TextColumn(help=components.REBOOT_HELP)})
 
 
 def _tab_rows(frame: pd.DataFrame) -> None:
@@ -258,7 +276,10 @@ def _tab_rows(frame: pd.DataFrame) -> None:
     with st.container(border=True):
         theme.title("Selected row")
         st.markdown(f"#### {row['Title']}")
-        theme.badges([(str(row["Severity"]), "solid"), (str(row["Topic"]), ""), (str(row["SLA Status"]), "gray")])
+        theme.badges([(str(row["Severity"]), "solid"), (str(row["Topic"]), ""), (str(row["SLA Status"]), "gray"),
+                      components.reboot_badge(row.get(reboot.REBOOT) == reboot.YES)])
         st.caption(_owner_reason(row))
+        if row.get(reboot.REASON):
+            st.caption(f"**Reboot.** {row[reboot.REASON]}.")
         _finding_text(row)
         _scan_result(row)

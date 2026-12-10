@@ -10,7 +10,7 @@ import settings
 from agents import base_agent
 from agents.base_agent import AgentError
 from memory.knowledge_base import KnowledgeBase
-from tools import server_search
+from tools import reboot, server_search
 from ui import state, theme
 from workflows import playbook, recommend
 
@@ -28,6 +28,32 @@ def server_filter(where: Any, frame: pd.DataFrame, hostnames: dict[str, str], ke
         servers = frame.loc[found, "Device Name"].nunique() if "Device Name" in frame else int(found.sum())
         where.caption(f"{servers:,} server(s) match." if servers else "No server matches.")
     return found
+
+
+REBOOT_CHOICES = ["Needs a reboot", "No reboot"]
+REBOOT_HELP = ("Whether the fix ends in a server reboot. Yes for kernel updates, core system packages (glibc, "
+               "systemd ...), Windows updates, operating system upgrades and boot-time baseline settings, or when "
+               "the report or a stored AI recommendation says so. Everything else needs at most a service restart.")
+
+
+def reboot_filter(where: Any, frame: pd.DataFrame, key: str) -> pd.Series:
+    """A "Reboot" choice in ``where``; returns which rows of ``frame`` match it (all when nothing is picked)."""
+    picked = where.pills("Reboot", REBOOT_CHOICES, key=key, help=REBOOT_HELP)
+    if not picked or reboot.REBOOT not in frame:
+        return pd.Series(True, index=frame.index)
+    return frame[reboot.REBOOT].eq(reboot.YES if picked == REBOOT_CHOICES[0] else reboot.NO)
+
+
+def reboot_badge(needed: bool) -> tuple[str, str]:
+    return ("Needs a reboot", "red") if needed else ("No reboot", "gray")
+
+
+def with_server_reboot(table: pd.DataFrame, vulns: pd.DataFrame, mbss: pd.DataFrame,
+                       server: str = "Device Name") -> pd.DataFrame:
+    """A per-server table with Reboot (Yes / No) and Reboot because, from the rows given."""
+    why = reboot.server_flags(vulns, mbss).set_index("Device Name")["Reboot because"].to_dict()
+    return table.assign(**{"Reboot": table[server].map(lambda name: reboot.YES if name in why else reboot.NO),
+                           "Reboot because": table[server].map(lambda name: why.get(name, ""))})
 
 
 def selected_row(event: Any) -> int | None:

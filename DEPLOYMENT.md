@@ -193,6 +193,9 @@ python -m tools.auth remove <name>
 - *Reference files*: see whether the AI Platforms Inventory and the team server list are there and what they hold,
   and upload a new copy (it is checked before it replaces the current file).
 - Upload reports and fix a report's week.
+- Application owners can upload their application's own server list on the Application view page (saved to
+  `reference/application_inventories.csv`). Keep that file when you update the project: it is not part of the
+  code and is the reference for the *Servers from* choice.
 - Map servers to production or development (saved to `reference/environment_overrides.csv`); unmapped servers
   count as production.
 - Label findings the OS / application rules cannot place.

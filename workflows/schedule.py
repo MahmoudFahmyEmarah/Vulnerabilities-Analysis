@@ -17,7 +17,7 @@ import pandas as pd
 from agents.scheduler import SchedulerAgent
 from guardrails import input_checks
 from guardrails.output_checks import MAX_WAVES, enforce_schedule, strip_images, wave_limits
-from tools import grouping
+from tools import grouping, reboot
 from tools.environment import DEV, PROD, SRC_ASSUMED
 from tools.saudi_calendar import SaudiCalendar, Slot
 
@@ -87,6 +87,8 @@ def build_context(application: str, vulns: pd.DataFrame, mbss: pd.DataFrame, cs:
     if not mbss.empty:
         touch(mbss)
         add(mbss, "mbss_hardening")
+        flagged = reboot.with_flags(mbss, "mbss")
+        reboots |= set(flagged.loc[flagged[reboot.REBOOT] == reboot.YES, "Device Name"])
         grouped = mbss.groupby("Control Description").agg(servers=("Device Name", "nunique"),
                                                           criticality=("Criticality", "first"))
         top_items["mbss_hardening"] = [{"item": str(title)[:160], **row} for title, row in
@@ -241,11 +243,17 @@ def _guard(plan: dict[str, Any], slots: list[Slot], context: dict[str, Any], cal
            policies: dict[str, Any], counts: dict[str, int]) -> dict[str, Any]:
     """Run the schedule guardrail with this application's work estimates and wave counts."""
     rules = policies["scheduling"]
-    return enforce_schedule(plan, slots, context["servers"], calendar,
+    plan = enforce_schedule(plan, slots, context["servers"], calendar,
                             minutes=_server_minutes(context, policies),
                             parallel=max(1, int(rules["max_parallel_servers"])),
                             soak_days=int(rules["soak_days_before_production"]),
                             waves_per_env=counts, max_waves=max_waves(policies))
+    # Which servers reboot is a fact of the findings (tools/reboot), not something a plan decides: every
+    # wave, drafted or refined by the model, gets its list from the context.
+    for wave in plan["waves"]:
+        wave["reboot_servers"] = [s for s in wave["servers"] if context["per_server"].get(s, {}).get("reboot")]
+        wave["downtime_expected"] = bool(wave["reboot_servers"])
+    return plan
 
 
 def _wave(name: str, environment: str, servers: list[str], context: dict[str, Any], rationale: str) -> dict[str, Any]:
@@ -258,10 +266,11 @@ def _wave(name: str, environment: str, servers: list[str], context: dict[str, An
         items.append(f"{BUNDLES[bundle]}: {findings} item(s) on {len(on)} server(s)")
     restarts = sum(1 for s in servers if context["per_server"][s].get("reboot"))
     if restarts:
-        items.append(f"Host restart on {restarts} server(s) (kernel, operating system or Windows updates)")
+        items.append(f"Host restart on {restarts} server(s) (kernel, core packages, Windows updates or a "
+                     "boot-time baseline setting)")
     return {
         "name": name, "environment": environment, "slot_id": "", "servers": servers, "work_items": items,
-        "downtime_expected": "os_patching" in bundles or bool(restarts),
+        "downtime_expected": bool(restarts),   # a host restart; without one a fix restarts a service at most
         "pre_checks": list(_PRE_CHECKS), "post_checks": list(_POST_CHECKS),
         "rollback": " ".join(_ROLLBACK[b] for b in bundles), "rationale": rationale,
     }
@@ -399,6 +408,7 @@ def plan_table(plan: dict[str, Any]) -> pd.DataFrame:
     rows = []
     for wave in plan["waves"]:
         windows = wave.get("windows", [])
+        rebooting = set(wave.get("reboot_servers", []))
         for number, window in enumerate(windows, 1):
             rows.append({
                 "Wave": wave["name"], "Environment": wave["environment"],
@@ -406,7 +416,9 @@ def plan_table(plan: dict[str, Any]) -> pd.DataFrame:
                 "Window type": window["window_kind"], "Servers": len(window["servers"]),
                 "Estimated minutes": window["estimated_minutes"], "Window minutes": window["window_minutes"],
                 "Downtime": "Yes" if wave.get("downtime_expected") else "No",
+                "Servers to reboot": sum(1 for s in window["servers"] if s in rebooting),
                 "Work": "; ".join(wave.get("work_items", [])), "Server list": ", ".join(window["servers"]),
+                "Reboot list": ", ".join(s for s in window["servers"] if s in rebooting),
             })
     return pd.DataFrame(rows)
 
@@ -417,19 +429,56 @@ def wave_table(plan: dict[str, Any]) -> pd.DataFrame:
         "Wave": wave["name"], "Environment": wave["environment"], "Windows": len(wave.get("windows", [])),
         "Starts": wave["start"], "Ends": wave["end"], "Servers": len(wave["servers"]),
         "Estimated hours": round(wave.get("estimated_minutes", 0) / 60, 1),
+        "Servers to reboot": len(wave.get("reboot_servers", [])),
         "Downtime": "Yes" if wave.get("downtime_expected") else "No", "Work": "; ".join(wave.get("work_items", [])),
     } for wave in plan["waves"]])
 
 
+# ------------------------------------------------------ which servers to plan ----
+SERVER_CHOICES = {
+    "all": "All servers",
+    "reboot": "Only servers that need a reboot",
+    "no_reboot": "Only servers that need no reboot",
+}
+
+
+def choose_servers(vulns: pd.DataFrame, mbss: pd.DataFrame, cs: pd.DataFrame,
+                   which: str = "all") -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
+    """The three frames cut down to the servers to plan: all of them, only those whose fixes end in a
+    reboot (tools/reboot), or only those that need none. A server's every finding stays with it."""
+    if which not in ("reboot", "no_reboot"):
+        return vulns, mbss, cs
+    needing = reboot.servers_needing_reboot(vulns, mbss)
+
+    def part(frame: pd.DataFrame) -> pd.DataFrame:
+        if frame.empty:
+            return frame
+        inside = frame["Device Name"].isin(needing)
+        return frame[inside if which == "reboot" else ~inside]
+
+    return part(vulns), part(mbss), part(cs)
+
+
 # ------------------------------------------------- one call for other pages ----
+def pending_servers(vulns: pd.DataFrame, mbss: pd.DataFrame, cs: pd.DataFrame) -> set[str]:
+    """Every server of the frames that has something to fix."""
+    found: set[str] = set()
+    for frame in (vulns, mbss, cs[cs["Gaps"] > 0] if not cs.empty and "Gaps" in cs else cs):
+        if not frame.empty:
+            found |= set(frame["Device Name"])
+    return found
+
+
 def recommended_plan(application: str, vulns: pd.DataFrame, mbss: pd.DataFrame, cs: pd.DataFrame,
-                     calendar: SaudiCalendar, policies: dict[str, Any],
-                     now: datetime | None = None) -> tuple[dict[str, Any], dict[str, int], dict[str, Any] | None]:
+                     calendar: SaudiCalendar, policies: dict[str, Any], now: datetime | None = None,
+                     which: str = "all") -> tuple[dict[str, Any], dict[str, int], dict[str, Any] | None]:
     """(context, wave counts, plan) for one application, sized by its work: the "Automatic" wave mode.
 
-    The plan is the rule-based draft, already on valid windows. It is None when nothing is pending.
+    ``which`` plans all servers, only those that need a reboot, or only those that need none
+    (SERVER_CHOICES). The plan is the rule-based draft, already on valid windows. It is None when
+    nothing is pending.
     """
-    context = build_context(application, vulns, mbss, cs)
+    context = build_context(application, *choose_servers(vulns, mbss, cs, which))
     if not context["per_server"]:
         return context, {}, None
     counts = wave_counts(context, policies, "automatic")
