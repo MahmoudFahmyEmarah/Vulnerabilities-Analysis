@@ -123,6 +123,21 @@ How the environment of a server is decided, strongest first: the override file, 
 the application name in the latest reports (Prod / DR / NonProd / Dev ...), then the team server list
 (`MS_All_servers.xlsx`). If nothing is known, the server is treated as **production**.
 
+### Company logo and the sign-in page
+
+The sign-in page shows the company logo over the sign-in form, beside an animated picture of what the dashboard
+does: servers are scanned, their findings turn from red to amber to green, and the shield closes. After sign-in
+the logo sits at the top of the sidebar on every page.
+
+The logo is a file you add, because the app never redraws it: put the official one at **`assets/stc_logo.svg`**
+(or `.png`, `.jpg`, `.webp`), or name another file under `app.logo` in `config.yaml`. Use the version made for a
+light background. Until a file is there, both places show the company name (`app.company`) as text. Details:
+`assets/README.md`.
+
+The animation is one small picture moved by CSS only: no script, nothing loaded from the internet (it works on an
+airgapped CML), nothing from the reports in it, and it stands still for people whose system asks for reduced
+motion. It lives in `ui/brand.py`.
+
 ### Who fixes a finding: OS team or application team
 
 Each finding title is given an owner and a confidence:
@@ -241,6 +256,16 @@ MBSS pages, a column of the Application view's server table and of the Excel exp
 *Servers to plan* on the Fix Schedule page plans all servers, only the servers that need a reboot, or only those
 that need none, and every wave lists the servers that reboot in it.
 
+The Vulnerabilities, MBSS and CS Controls pages show two columns, right after the server and its environment:
+
+- **Reboot**: about the row itself. Does this finding, this failed check, or closing this server's CS gaps end in a
+  reboot?
+- **Server reboot**: about the server. Does it reboot for any of its open findings in the sidebar scope, whichever
+  of the three reports they are in? It is the same on every row of a server.
+
+The per-server tables add **Reboot because** (the reasons), and the CS Controls page has a *Server reboot* filter
+and a *Reboot from* column (the reports the need comes from) in its column list.
+
 ### When the report's server list is wrong: an application's own inventory
 
 The reports sometimes file a server under the wrong application, leave one out or still list one that has left.
@@ -253,6 +278,30 @@ addresses. It is stored in `reference/application_inventories.csv` (`config.yaml
 inventory** (whatever application the reports give those servers) or **Both**. The Application view, Fix Schedule
 and Email report pages share the choice. The panel also shows which servers both sources list and which only one
 does. An environment given in the inventory wins for those servers.
+
+**Editing the list.** The stored list is a table on the same panel: change a cell, add a server in the empty row
+at the bottom, or tick rows and delete them, then *Save the changes*. Nothing is stored before that. Uploading a
+new sheet still replaces the whole list. A server an admin already confirmed stays confirmed when the list is
+edited or replaced.
+
+**Source of truth.** By default the reports decide which servers an application has, and the inventory is a choice
+on the three pages above. An admin can press *Make it the source of truth* on the panel. From then on every page
+(Overview, Vulnerabilities, MBSS, CS Controls, Explore data, Trends, the schedule, the email and the export) takes
+that application's servers from its list:
+
+- a server of the list counts as the application, whatever application the reports give it (the reports' own label
+  stays in the *Report Application* column);
+- a server the reports file under the application that the list leaves out is shown as
+  *“<application> (not in its inventory)”*. It stays visible with its findings; it no longer counts as the
+  application;
+- an environment given in the list wins for the application's servers;
+- *Servers from* is fixed to the inventory for that application.
+
+*Stop using it as the source of truth* puts the reports back in charge. Switching it on is the admin's statement
+that the list is right, so the rows nobody had confirmed become confirmed by that admin. After that, a user limited
+to some applications can still edit the list, but a server the reports file under another application waits for an
+admin before it moves. The setting is the *Source of truth* column of `reference/application_inventories.csv`, and
+switching it is written to the audit log.
 
 A user whose account is limited to some applications can upload an inventory for them. A server the reports file
 under an application outside that limit is stored as *Waiting for an admin* and counts only after an admin
@@ -416,7 +465,8 @@ workflows/          recommendation flow, fix-schedule flow, Excel export, email 
 guardrails/         what may be sent to the model, checks on what comes back, change-window policy
 evals/              tests, classifier golden set, mock model endpoint
 observability/      one log line per model call (no prompt text) and per remote run (no output)
-ui/                 theme, charts, shared state, the pages
+ui/                 theme, logo and sign-in animation (brand.py), charts, shared state, the pages
+assets/             the company logo file (you add it: see assets/README.md)
 ```
 
 ## Tests

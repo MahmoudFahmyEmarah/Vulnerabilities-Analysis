@@ -11,7 +11,8 @@ import streamlit as st
 
 import settings
 from memory.knowledge_base import KnowledgeBase
-from tools import classifier, data_loader as dl, environment as env, groups, history, inventory as inv, reboot
+from tools import (app_inventory, classifier, data_loader as dl, environment as env, groups, history,
+                   inventory as inv, reboot)
 from ui import account
 
 
@@ -26,6 +27,9 @@ class Data:
     team_ips: frozenset[str] = frozenset()
     inventory: pd.DataFrame = field(default_factory=pd.DataFrame)   # AI Platforms Inventory (reference)
     inventory_ips: frozenset[str] = frozenset()
+    # address -> the application the reports give it, before the applications' own inventories refile it
+    report_labels: dict[str, str] = field(default_factory=dict)
+    truth_applications: tuple[str, ...] = ()      # applications whose own inventory is the source of truth
 
     @property
     def ai_platforms(self) -> frozenset[str]:
@@ -69,9 +73,40 @@ def _apply_inventory(frame: pd.DataFrame, inventory: pd.DataFrame) -> pd.DataFra
     return out
 
 
+def _labels(frames) -> dict[str, str]:
+    """address -> application, from the first frame that lists the server."""
+    labels: dict[str, str] = {}
+    for frame in frames:
+        if frame is None or frame.empty or "Applications" not in frame:
+            continue
+        servers = frame.drop_duplicates("Device Name")
+        for address, application in zip(servers["Device Name"], servers["Applications"]):
+            if pd.notna(address) and pd.notna(application):
+                labels.setdefault(address, application)
+    return labels
+
+
+def _truth(labels: dict[str, str], errors: dict[str, str] | None = None) -> app_inventory.Truth:
+    """What the applications' own source-of-truth inventories change for these servers (tools/app_inventory)."""
+    try:
+        return app_inventory.truth(app_inventory.load(), labels)
+    except Exception as error:  # noqa: BLE001 - a broken inventories file must not take the reports down
+        if errors is not None:
+            errors["application_inventories"] = (
+                f"Could not read the application inventories ({app_inventory.inventory_file().name}): {error}. "
+                "Servers are filed as the reports say until the file is fixed.")
+        return app_inventory.Truth()
+
+
+def _refiled(frame: pd.DataFrame) -> tuple[pd.DataFrame, app_inventory.Truth]:
+    """One report of another week, filed by the source-of-truth inventories like the current reports."""
+    truth = _truth(_labels([frame]))
+    return app_inventory.relabel(frame, truth.moves), truth
+
+
 @st.cache_resource(show_spinner=False, max_entries=2)
 def _enrich(signatures: tuple, overrides_sig: tuple, server_sig: tuple, config_sig: tuple, labels_sig: str,
-            inventory_sig: tuple = ()) -> Data:
+            inventory_sig: tuple = (), app_inventory_sig: tuple = ()) -> Data:
     """Load the three reports and add environment, SLA and topic columns. Cached until an input changes."""
     config, policies = settings.load_config(), settings.load_policies()
     files: dict[str, Path | None] = {}
@@ -97,6 +132,10 @@ def _enrich(signatures: tuple, overrides_sig: tuple, server_sig: tuple, config_s
         errors["inventory"] = f"Could not read the AI Platforms Inventory: {error}"
         inventory = pd.DataFrame(columns=inv.COLUMNS)
     frames = {kind: _apply_inventory(frame, inventory) for kind, frame in frames.items()}
+    # An application's own inventory that is its source of truth decides which servers are the application's.
+    report_labels = _labels(frames.values())
+    truth = _truth(report_labels, errors)
+    frames = {kind: app_inventory.relabel(frame, truth.moves) for kind, frame in frames.items()}
 
     server_list = _read_server_list(errors)
     device_columns = ["Device Name", "Applications", "Platform", "Report Application"]
@@ -104,6 +143,8 @@ def _enrich(signatures: tuple, overrides_sig: tuple, server_sig: tuple, config_s
     all_devices = (pd.concat(known).drop_duplicates("Device Name") if known
                    else pd.DataFrame(columns=device_columns[:3]))
     resolved = _resolve(all_devices, server_list, inventory, errors)
+    if "overrides" not in errors:     # with a broken override file every server stays production
+        resolved = app_inventory.with_environments(resolved, truth.environments)
     devices = all_devices.merge(resolved, on="Device Name", how="left")
     team_ips = frozenset(server_list["IP"]) if not server_list.empty else frozenset()
 
@@ -128,7 +169,7 @@ def _enrich(signatures: tuple, overrides_sig: tuple, server_sig: tuple, config_s
     mbss = reboot.with_flags(with_environment(frames[dl.MBSS]), "mbss",
                              {key.split(": ", 1)[-1] for key in said.get("mbss", ())})
     return Data(vulns, mbss, with_environment(frames[dl.CS]), devices, files, errors,
-                team_ips, inventory, frozenset(inventory["IP"]))
+                team_ips, inventory, frozenset(inventory["IP"]), report_labels, tuple(truth.applications))
 
 
 def _file_sig(path: Path) -> tuple:
@@ -167,7 +208,8 @@ def _arguments() -> tuple:
         chosen.append(_signature(path))
     return (tuple(chosen), _file_sig(settings.overrides_file()), _file_sig(settings.server_list_file()),
             _file_sig(settings.CONFIG_FILE) + _file_sig(settings.POLICIES_FILE), _labels_sig(),
-            _file_sig(settings.inventory_file()) if settings.inventory_file() else ())
+            _file_sig(settings.inventory_file()) if settings.inventory_file() else (),
+            _file_sig(app_inventory.inventory_file()))
 
 
 def load() -> Data:
@@ -204,7 +246,8 @@ def _limited(arguments: tuple, allowed: tuple[str, ...]) -> Data:
     servers = set(devices["Device Name"]) if not devices.empty else set()
     inventory = data.inventory[data.inventory["IP"].isin(servers)] if not data.inventory.empty else data.inventory
     return replace(data, vulns=vulns, mbss=mbss, cs=cs, devices=devices, team_ips=frozenset(data.team_ips & servers),
-                   inventory=inventory, inventory_ips=frozenset(data.inventory_ips & servers))
+                   inventory=inventory, inventory_ips=frozenset(data.inventory_ips & servers),
+                   report_labels={address: label for address, label in data.report_labels.items() if address in servers})
 
 
 # ---------------------------------------------------------------------- weeks ----
@@ -245,7 +288,8 @@ def _context_sig() -> tuple:
     """Everything besides the report files that changes how a week is enriched."""
     return (_file_sig(settings.overrides_file()), _file_sig(settings.server_list_file()),
             _file_sig(settings.CONFIG_FILE) + _file_sig(settings.POLICIES_FILE),
-            _file_sig(settings.inventory_file()) if settings.inventory_file() else ())
+            _file_sig(settings.inventory_file()) if settings.inventory_file() else (),
+            _file_sig(app_inventory.inventory_file()))
 
 
 def _read_server_list(errors: dict[str, str] | None = None) -> pd.DataFrame:
@@ -302,7 +346,7 @@ _COMPARE_COLUMNS = {
 
 
 def _prepared(kind: str, path: Path, inventory: pd.DataFrame) -> pd.DataFrame:
-    frame = _apply_inventory(dl.LOADERS[kind](path), inventory)
+    frame, _ = _refiled(_apply_inventory(dl.LOADERS[kind](path), inventory))
     if kind == dl.VULN:
         config = settings.load_config()
         frame = dl.add_sla(frame, config["sla_days"], int(config["sla_due_soon_days"]))
@@ -327,7 +371,8 @@ def _changes(kind: str, current: tuple, previous: tuple, current_files: tuple, p
     else:
         compare = history.vulnerability_changes if kind == dl.VULN else history.mbss_changes
         result = compare(now, before, _week_servers(current_files), _week_servers(previous_files))
-    return _with_environment(result.drop(columns=["Environment", "Env Source"], errors="ignore"), _inventory)
+    changed = _with_environment(result.drop(columns=["Environment", "Env Source"], errors="ignore"), _inventory)
+    return app_inventory.with_environments(changed, _truth(_labels([changed])).environments)
 
 
 def _week_files(week: Week) -> tuple:
@@ -348,7 +393,8 @@ def changes(kind: str, current: Week, previous: Week, data: Data) -> pd.DataFram
 
 @st.cache_resource(show_spinner=False, max_entries=64)
 def _summary(kind: str, signature: tuple, context: tuple, _inventory: pd.DataFrame) -> pd.DataFrame:
-    return _with_environment(_apply_inventory(dl.load_summary(kind, Path(signature[0])), _inventory), _inventory)
+    frame, truth = _refiled(_apply_inventory(dl.load_summary(kind, Path(signature[0])), _inventory))
+    return app_inventory.with_environments(_with_environment(frame, _inventory), truth.environments)
 
 
 def trend(week_list: list[Week], data: Data, by: str | tuple[str, ...] = ()) -> pd.DataFrame:

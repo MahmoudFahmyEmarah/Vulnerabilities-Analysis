@@ -11,8 +11,9 @@ from workflows import recommend
 
 # "All rows" as it opens: every field of the report (and what this app adds), long text last. Names of
 # people and the fields that repeat another one (Department Name = Platform) are in the column picker.
-ROW_COLUMNS = ["Platform", "Applications", "Server Role", "Device Name", "Environment", "Criticality", "MBSS Score",
-               "Reboot", "OS Family", "Control Description", "Qualys Control ID", "Source Check ID", "Policy ID",
+ROW_COLUMNS = ["Platform", "Applications", "Server Role", "Device Name", "Environment", "Reboot",
+               components.SERVER_REBOOT, "Criticality", "MBSS Score", "OS Family", "Control Description",
+               "Qualys Control ID", "Source Check ID", "Policy ID",
                "Days Failing", "Posture Modified Date", "Evaluation Date", "Last Compliance Scan Date Time",
                "Last Scan Date Time", "VM Integration", "VM Authentication", "Tracking Method", "Overall Status",
                "Config Scan ID", "Report Application", "Reboot Reason", "Posture Evidence", "Expected Configuration",
@@ -112,10 +113,11 @@ def _detail(frame: pd.DataFrame, control_id: str, control: str) -> None:
                 st.code(strip_html(first.get("Expected Configuration"))[:3000] or "Not provided.", language=None)
                 st.code(strip_html(first.get("Posture Evidence"))[:3000] or "Not provided.", language=None)
         with right:
-            columns = ["Device Name", "Applications", "Environment", "Days Failing", "MBSS Score",
-                       "Posture Modified Date", "VM Authentication", "Tracking Method"]
+            columns = ["Device Name", "Applications", "Environment", "Reboot", components.SERVER_REBOOT,
+                       "Days Failing", "MBSS Score", "Posture Modified Date", "VM Authentication", "Tracking Method"]
             servers = rows[[column for column in columns if column in rows]]
-            st.dataframe(servers.sort_values("Days Failing", ascending=False), hide_index=True, height=330)
+            st.dataframe(servers.sort_values("Days Failing", ascending=False), hide_index=True, height=330,
+                         column_config=components.REBOOT_COLUMNS)
     components.recommendation_panel(recommend.MBSS, first.to_dict(), key=f"{control_id}-{control[:60]}", servers=rows)
 
 
@@ -145,16 +147,21 @@ def _tab_servers(frame: pd.DataFrame) -> None:
         servers = servers.merge(frame.groupby("Device Name", sort=False)[facts].first().reset_index(),
                                 on="Device Name", how="left")
     servers = components.with_server_reboot(servers, pd.DataFrame(), frame)
-    st.caption("Reboot says whether closing any of the server's failed checks ends in a reboot, and why. The MBSS "
-               "Score columns count the server's failed checks by the score the report gives them.")
+    servers = components.reboot_columns_after(components.flag_server_reboot(
+        servers, set(frame.loc[frame[components.SERVER_REBOOT] == reboot.YES, "Device Name"])))
+    st.caption("Reboot says whether closing any of the server's failed checks ends in a reboot, and why. Server "
+               "reboot also counts its open vulnerabilities and an obsolete operating system. The MBSS Score "
+               "columns count the server's failed checks by the score the report gives them.")
     components.capped_table(servers.sort_values("Critical", ascending=False), "m_servers", "mbss_by_server.csv",
-                            height=420, column_config={"Reboot": st.column_config.TextColumn(help=components.REBOOT_HELP)})
+                            height=420, column_config=components.REBOOT_COLUMNS)
 
 
 def _tab_rows(frame: pd.DataFrame) -> None:
     st.caption("Every field of the report, one row per failed check. Evidence, expected configuration, remediation "
-               "and rationale are shortened here and complete in the download.")
-    components.field_table(frame, "m_rows", "mbss_failed_checks.csv", ROW_COLUMNS, height=420)
+               "and rationale are shortened here and complete in the download. Reboot is about the check; Server "
+               "reboot says whether the server reboots for any of its open findings, in any of the three reports.")
+    components.field_table(frame, "m_rows", "mbss_failed_checks.csv", ROW_COLUMNS, height=420,
+                           column_config=components.REBOOT_COLUMNS)
 
 
 def render() -> None:
@@ -178,6 +185,7 @@ def render() -> None:
     if frame.empty:
         st.info("No controls match these filters.")
         return
+    frame = components.flag_server_reboot(frame, components.servers_to_reboot(data))
 
     critical = int((frame["Criticality"] == "Critical").sum())
     servers = frame["Device Name"].nunique()

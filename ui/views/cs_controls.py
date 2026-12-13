@@ -48,7 +48,7 @@ def gap_rules(cs: pd.DataFrame) -> pd.DataFrame:
 def server_columns(cs: pd.DataFrame) -> list[str]:
     """The Servers table as it opens: where the server is, its gaps, then every field of the report
     (what the report says for each control and its score, then the fields that are not counted)."""
-    columns = PLACE_COLUMNS + ["Gaps", "Controls with a gap"]
+    columns = PLACE_COLUMNS + [components.SERVER_REBOOT, "Reboot because", "Gaps", "Controls with a gap"]
     for control in dl.cs_controls_in(cs):
         status_column, score_column = dl.CS_CONTROLS[control]
         columns += [status_column] + ([score_column] if score_column else [])
@@ -97,8 +97,12 @@ def _control_detail(cs: pd.DataFrame, long: pd.DataFrame, vulns: pd.DataFrame) -
         if control == "EDR" and "EDR Source" in cs:
             table = table.merge(cs[["Device Name", "EDR Source"]].drop_duplicates("Device Name"), on="Device Name",
                                 how="left")
+        if components.SERVER_REBOOT in cs:
+            table = components.flag_server_reboot(
+                table, set(cs.loc[cs[components.SERVER_REBOOT] == reboot.YES, "Device Name"]))
         components.capped_table(table.sort_values(["Applications", "Device Name"]), "c_gap_rows",
-                                f"cs_gap_{control.lower().replace(' ', '_')}.csv", height=300)
+                                f"cs_gap_{control.lower().replace(' ', '_')}.csv", height=300,
+                                column_config=components.REBOOT_COLUMNS)
 
     os_mix = ""
     if not vulns.empty:
@@ -117,7 +121,7 @@ def _control_detail(cs: pd.DataFrame, long: pd.DataFrame, vulns: pd.DataFrame) -
 
 def render() -> None:
     data = state.load()
-    vulns, _, cs, _ = state.filtered(data)
+    vulns, mbss, cs, _ = state.filtered(data)
     theme.hero(
         "CS Controls · cybersecurity control coverage",
         "Security control coverage",
@@ -135,11 +139,19 @@ def render() -> None:
         st.info("No CS Controls data in this scope. Check the sidebar filters or add the report on the Settings page.")
         return
 
+    # Does the server reboot for any of its open findings? Worked out before the page's own filters.
+    why = reboot.server_flags(vulns, mbss, cs=cs).set_index("Device Name")
+    cs = components.flag_server_reboot(cs, set(why.index)).assign(**{
+        "Reboot because": cs["Device Name"].map(why["Reboot because"]).fillna(""),
+        "Reboot from": cs["Device Name"].map(why["Reboot from"]).fillna("")})
     with st.container(border=True):
-        search, _ = st.columns([1, 1])
-        cs = cs[components.server_filter(search, cs, state.hostnames(data), "c_server")]
+        search, needs = st.columns([1, 1])
+        found = components.server_filter(search, cs, state.hostnames(data), "c_server")
+        found &= components.reboot_filter(needs, cs, "c_reboot", column=components.SERVER_REBOOT,
+                                          label="Server reboot", help=components.SERVER_REBOOT_HELP)
+        cs = cs[found]
     if cs.empty:
-        st.info("No server in the CS Controls report matches this search.")
+        st.info("No server in the CS Controls report matches these filters.")
         return
 
     controls = dl.cs_controls_in(cs)
@@ -196,11 +208,13 @@ def render() -> None:
         if only_gaps:
             table = table[table["Gaps"] > 0]
         st.caption("Add or remove columns below: the state worked out per control, the department and the other "
-                   "fields of the report are in the list. Reboot is Yes only for an obsolete operating system (the "
-                   "upgrade ends in a reboot); onboarding any other control installs an agent or changes a setting. "
-                   "A reboot that a server's vulnerabilities or failed MBSS checks need is shown on the Application "
-                   "view page.")
+                   "fields of the report are in the list. **Server reboot** says whether the server reboots for any "
+                   "of its open findings (a vulnerability, a failed MBSS check or an obsolete operating system); "
+                   "Reboot because gives the reasons and Reboot from, in the column list, the reports they come "
+                   "from. **Reboot** is about closing the CS gaps alone: Yes only for an obsolete operating system "
+                   "(the upgrade ends in a reboot), because onboarding any other control installs an agent or "
+                   "changes a setting.")
         components.field_table(table.sort_values("Gaps", ascending=False), "c_servers", "cs_controls_by_server.csv",
-                               server_columns(table), height=380)
+                               server_columns(table), height=380, column_config=components.REBOOT_COLUMNS)
 
     _control_detail(cs, long, vulns)

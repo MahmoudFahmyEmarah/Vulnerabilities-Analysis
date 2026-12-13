@@ -37,12 +37,47 @@ REBOOT_HELP = ("Whether the fix ends in a server reboot. Yes for kernel updates,
                "the report or a stored AI recommendation says so. Everything else needs at most a service restart.")
 
 
-def reboot_filter(where: Any, frame: pd.DataFrame, key: str) -> pd.Series:
+SERVER_REBOOT = "Server reboot"
+SERVER_REBOOT_HELP = ("Whether the server needs a reboot for any of its open findings in the sidebar scope: a "
+                      "vulnerability, a failed MBSS check, or an obsolete operating system in the CS Controls "
+                      "report. It is the same on every row of a server. The Reboot column beside it is about "
+                      "the row itself.")
+REBOOT_COLUMNS = {"Reboot": st.column_config.TextColumn(help=REBOOT_HELP),
+                  SERVER_REBOOT: st.column_config.TextColumn(help=SERVER_REBOOT_HELP)}
+
+
+def reboot_filter(where: Any, frame: pd.DataFrame, key: str, column: str = reboot.REBOOT, label: str = "Reboot",
+                  help: str = REBOOT_HELP) -> pd.Series:
     """A "Reboot" choice in ``where``; returns which rows of ``frame`` match it (all when nothing is picked)."""
-    picked = where.pills("Reboot", REBOOT_CHOICES, key=key, help=REBOOT_HELP)
-    if not picked or reboot.REBOOT not in frame:
+    picked = where.pills(label, REBOOT_CHOICES, key=key, help=help)
+    if not picked or column not in frame:
         return pd.Series(True, index=frame.index)
-    return frame[reboot.REBOOT].eq(reboot.YES if picked == REBOOT_CHOICES[0] else reboot.NO)
+    return frame[column].eq(reboot.YES if picked == REBOOT_CHOICES[0] else reboot.NO)
+
+
+def servers_to_reboot(data: Any) -> set[str]:
+    """Servers in the sidebar scope that need a reboot for any open finding, whichever report it is in."""
+    vulns, mbss, cs, _ = state.filtered(data)
+    return reboot.servers_needing_reboot(vulns, mbss, cs)
+
+
+def reboot_columns_after(frame: pd.DataFrame, after: str = "Environment") -> pd.DataFrame:
+    """``frame`` with its reboot columns moved right after ``after``, so they show without scrolling sideways."""
+    moved = [column for column in (reboot.REBOOT, SERVER_REBOOT, "Reboot because") if column in frame]
+    rest = [column for column in frame.columns if column not in moved]
+    position = rest.index(after) + 1 if after in rest else len(rest)
+    return frame[rest[:position] + moved + rest[position:]]
+
+
+def flag_server_reboot(frame: pd.DataFrame, needing: set[str], server: str = "Device Name") -> pd.DataFrame:
+    """``frame`` with the Server reboot column (Yes / No), placed after Reboot when the frame has one."""
+    if server not in frame:
+        return frame
+    flags = frame[server].isin(needing).map({True: reboot.YES, False: reboot.NO})
+    out = frame.drop(columns=SERVER_REBOOT, errors="ignore")
+    position = list(out.columns).index(reboot.REBOOT) + 1 if reboot.REBOOT in out else len(out.columns)
+    out.insert(position, SERVER_REBOOT, flags)
+    return out
 
 
 def reboot_badge(needed: bool) -> tuple[str, str]:

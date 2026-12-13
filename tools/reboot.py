@@ -244,4 +244,12 @@ def server_flags(vulns: pd.DataFrame, mbss: pd.DataFrame, most: int = 3,
 
 
 def servers_needing_reboot(vulns: pd.DataFrame, mbss: pd.DataFrame, cs: pd.DataFrame | None = None) -> set[str]:
-    return set(server_flags(vulns, mbss, cs=cs)["Device Name"])
+    """Servers where at least one open finding ends in a reboot: a vulnerability, a failed MBSS check or an
+    obsolete operating system. The same servers ``server_flags`` lists, without the reasons."""
+    servers = cs_reboot_servers(cs)
+    for frame, kind in ((vulns, "vulnerabilities"), (mbss, "mbss")):
+        if frame is None or frame.empty:
+            continue
+        flagged = with_flags(frame, kind)
+        servers |= set(flagged.loc[flagged[REBOOT] == YES, "Device Name"].dropna())
+    return servers
