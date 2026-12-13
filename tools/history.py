@@ -39,7 +39,8 @@ MBSS_CHANGES = [NEWLY_FAILING, STILL_FAILING, NOW_PASSING, NOT_RESCANNED]
 # ---- CS controls (one row per server and control that is a gap in either week)
 NEW_GAP, STILL_GAP, GAP_CLOSED = "New gap", "Still a gap", "Gap closed"
 CS_CHANGES = [NEW_GAP, STILL_GAP, GAP_CLOSED, NOT_RESCANNED]
-CS_GAP_STATES = ["Gap", "Partial"]
+CS_GAP_STATES = dl.CS_GAP_STATES
+NEW_CONTROL = "Control not in last week's report"
 
 REOPENED, NEW_SERVER, NEW_FINDING, SERVER_MISSING = (
     "Re-opened", "Server new this week", "New finding", "Server not in this week's reports")
@@ -164,6 +165,8 @@ def cs_changes(current: pd.DataFrame, previous: pd.DataFrame) -> pd.DataFrame:
     change[~gap_now & gap_before & in_now] = GAP_CLOSED
     change[gap_before & ~in_now] = NOT_RESCANNED
     detail = pd.Series("", index=merged.index, dtype="object")
+    if not previous.empty:      # a control the report started to list this week: all its gaps look new
+        detail[gap_now & ~merged["Control"].isin(dl.cs_controls_in(previous))] = NEW_CONTROL
     detail[gap_now & ~merged["Device Name"].isin(servers_before)] = NEW_SERVER
     detail[gap_before & ~in_now] = "Server not in this week's CS report"
 

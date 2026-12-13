@@ -354,13 +354,16 @@ def mbss_groups(mbss: pd.DataFrame) -> pd.DataFrame:
 
 # ---- CS controls ------------------------------------------------------------------------------------
 CS_FIX = {
-    "Antivirus": "Install the antivirus agent and check it reports to the console with current signatures.",
+    "Supported OS": "Upgrade or replace the operating system with a release the vendor still supports (the "
+                    "report lists the server as running an obsolete one).",
+    "Vulnerability scan": "Open the scanner's network path to the server if it is not reachable, give the scanner "
+                          "an authenticated scan account, and confirm the next scan is authenticated.",
     "EDR": "Install the EDR sensor and confirm the server appears in the EDR console.",
+    "Antivirus": "Install the antivirus agent and check it reports to the console with current signatures.",
     "SIEM": "Forward the server's logs to the SIEM and confirm events arrive.",
-    "Vulnerability scan": "Give the scanner an authenticated scan account on the server and confirm the next scan "
-                          "is authenticated.",
+    "Attivo": "Onboard the server to the Attivo deception platform and confirm it shows as protected in the "
+              "Attivo console.",
     "Qualys agent": "Install the Qualys Cloud Agent and confirm it checks in.",
-    "PAM": "Onboard the server's privileged accounts to the privileged access management system.",
 }
 
 
@@ -461,8 +464,9 @@ def server_table(vulns: pd.DataFrame, mbss: pd.DataFrame, cs: pd.DataFrame, devi
     gaps = {} if cs.empty else {record["Device Name"]: cs_gap_names(record)
                                 for record in cs.drop_duplicates("Device Name").to_dict("records")}
     table["CS gaps"] = servers.map(lambda server: len(gaps.get(server, []))).astype(int)
-    # One flag per server, from its vulnerabilities and its failed MBSS checks (CS controls need no reboot).
-    why = reboot.server_flags(vulns, mbss).set_index("Device Name")["Reboot because"].to_dict()
+    # One flag per server, from its vulnerabilities, its failed MBSS checks and an obsolete OS in the CS report
+    # (the other CS controls need no reboot).
+    why = reboot.server_flags(vulns, mbss, cs=cs).set_index("Device Name")["Reboot because"].to_dict()
     table["Reboot"] = servers.map(lambda server: reboot.YES if server in why else reboot.NO)
     table["Reboot because"] = text(why)
     table["CS controls missing"] = servers.map(lambda server: ", ".join(gaps.get(server, [])))

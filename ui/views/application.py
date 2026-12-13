@@ -7,7 +7,7 @@ import pandas as pd
 import streamlit as st
 
 import settings
-from tools import app_inventory, auth, environment as env, grouping, reboot
+from tools import app_inventory, auth, data_loader as dl, environment as env, grouping, reboot
 from tools.saudi_calendar import SaudiCalendar
 from ui import account, app_scope, charts, components, handoff, state, theme
 from ui.views import schedule as schedule_view
@@ -16,7 +16,8 @@ from workflows import schedule as workflow
 
 TOPICS = ["Vulnerabilities", "MBSS", "CS controls"]
 _RESTART_TONE = {"Host reboot": "red", "Service restart": "orange", "No restart": "gray", "–": "gray"}
-_CS_TONE = {"Implemented": "", "Partial": "orange", "Gap": "red", "Exception": "gray", "Not in scope": "gray"}
+_CS_TONE = {"Implemented": "", "Partial": "orange", "Gap": "red", "Exception": "gray", "Not in scope": "gray",
+            "Not supported": "gray", "Unknown": "gray"}
 _LEVEL_TONE = {"Low": "gray", "Medium": "orange", "High": "red"}
 
 
@@ -213,7 +214,8 @@ def _server_detail(address: str, summary: pd.Series, vulns: pd.DataFrame, mbss: 
         else:
             row = cs[cs["Device Name"] == address].iloc[0]
             theme.badges([(f"{control}: {row.get(f'{control} State')}", _CS_TONE.get(row.get(f"{control} State"), "gray"))
-                          for control in grouping.CS_CONTROLS if f"{control} State" in row.index])
+                          for control in grouping.CS_CONTROLS
+                          if row.get(f"{control} State") not in (None, dl.NOT_REPORTED)])
             for control in grouping.cs_gap_names(row):
                 st.markdown(f"- **{control}.** {grouping.CS_FIX.get(control, '')}")
     st.caption("For an AI recommendation that covers a whole group, open the group under **By issue group**.")

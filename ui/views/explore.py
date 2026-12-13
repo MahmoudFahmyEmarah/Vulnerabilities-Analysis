@@ -2,6 +2,10 @@
 
 The sidebar scope (and the applications the signed-in user may see) applies first; the filters on
 this page narrow what is left. The filter rules themselves live in tools/explore.py.
+
+The CS Controls report opens already filtered on what counts as a gap (tools/data_loader.CS_GAP_VALUES):
+one filter per control column with its gap values picked, and "any filter" as the way they combine, so
+the rows are the servers with at least one gap.
 """
 from __future__ import annotations
 
@@ -11,6 +15,7 @@ import pandas as pd
 import streamlit as st
 
 import settings
+from tools import data_loader as dl
 from tools import explore
 from ui import charts, state, theme
 from workflows import export
@@ -19,12 +24,17 @@ REPORTS = ["Vulnerabilities", "MBSS", "CS Controls"]
 DEFAULT_COLUMNS = {
     "Vulnerabilities": ["Applications", "Device Name", "Environment", "Title", "Severity", "Topic", "SLA Status",
                         "Ageing in Days", "Operating System", "Qualys Status", "Date First Found"],
-    "MBSS": ["Platform", "Applications", "Device Name", "Environment", "Criticality", "OS Family",
-             "Control Description", "Days Failing", "Evaluation Date"],
-    "CS Controls": ["Device Name", "Host Name", "Applications", "Platform", "Environment", "Antivirus State",
-                    "EDR State", "SIEM State", "Vulnerability scan State", "Qualys agent State", "PAM State", "Gaps"],
+    "MBSS": ["Platform", "Applications", "Device Name", "Environment", "Criticality", "MBSS Score", "Reboot",
+             "OS Family", "Control Description", "Qualys Control ID", "Policy ID", "Days Failing", "Evaluation Date",
+             "VM Integration", "VM Authentication", "Tracking Method"],
+    # Where the server is and its gaps, then what the report says for every control and its score.
+    "CS Controls": ["Device Name", "Host Name", "Applications", "Platform", "Environment", "Gaps",
+                    "Controls with a gap",
+                    *(column for status, score in dl.CS_CONTROLS.values() for column in (status, score) if column),
+                    *dl.CS_OTHER_FIELDS],
 }
 ROW_NAME = {"Vulnerabilities": "findings", "MBSS": "failed checks", "CS Controls": "servers"}
+MATCH_LABELS = {explore.EVERY: "Every filter", explore.ANY: "Any filter"}
 MAX_EXCEL_ROWS = 50_000   # larger downloads are offered as CSV only: building a big workbook takes minutes
 
 _profiles: dict[tuple, dict[str, str]] = {}
@@ -59,9 +69,11 @@ def _rule(report: str, column: str, kind: str) -> explore.Rule:
                         include_blank=bool(saved.get(_key(report, column, "blank"))))
 
 
-def _rule_row(report: str, frame: pd.DataFrame, column: str, kind: str, rules: list[explore.Rule]) -> None:
+def _rule_row(report: str, frame: pd.DataFrame, column: str, kind: str, rules: list[explore.Rule],
+              match: str = explore.EVERY) -> None:
     """One filter line: the column, its condition, and the values. The values offered are those still
-    possible after the other columns' filters, as in a spreadsheet."""
+    possible after the other columns' filters, as in a spreadsheet; when any one filter is enough, the
+    other columns do not narrow them."""
     name, condition, body = st.columns([1.5, 1.2, 4.3], vertical_alignment="center")
     name.html(f'<div class="sp-title">{theme.esc(column)}</div>')
     modes = explore.MODES[kind]
@@ -69,7 +81,7 @@ def _rule_row(report: str, frame: pd.DataFrame, column: str, kind: str, rules: l
     if st.session_state.get(mode_key) not in modes:
         st.session_state[mode_key] = modes[0]
     mode = condition.selectbox("Condition", modes, key=mode_key, label_visibility="collapsed")
-    others = frame[explore.apply(frame, rules, skip=column)]
+    others = frame if match == explore.ANY else frame[explore.apply(frame, rules, skip=column)]
 
     if mode in explore.PICK_MODES:
         key = _key(report, column, "values")
@@ -103,25 +115,72 @@ def _clear(report: str) -> None:
     for key in [key for key in st.session_state if str(key).startswith(f"x::{report}::")]:
         del st.session_state[key]
     st.session_state[f"x_columns::{report}"] = []
+    st.session_state[f"x_match::{report}"] = explore.EVERY
 
 
-def _filters(report: str, frame: pd.DataFrame, kinds: dict[str, str]) -> tuple[list[explore.Rule], list[str]]:
-    """The filter builder. Returns the rules and the columns they are on."""
+def gap_filters(frame: pd.DataFrame, kinds: dict[str, str]) -> dict[str, list[str]]:
+    """The CS gap rules as Explore filters: {report column: the values in it that count as a gap}.
+
+    The values are taken from the data as it is spelled there, so each one can be picked in the list. A
+    control whose column the report lacks, or that has no gap value in scope, gets no filter.
+    """
+    found: dict[str, list[str]] = {}
+    for control, (status_column, _) in dl.CS_CONTROLS.items():
+        if status_column not in frame.columns or kinds.get(status_column) != explore.VALUES:
+            continue
+        values = [value for value in explore.value_counts(frame[status_column]) if dl.cs_is_gap(control, value)]
+        if values:
+            found[status_column] = values
+    return found
+
+
+def _set_gap_filters(report: str, frame: pd.DataFrame, kinds: dict[str, str]) -> None:
+    """Put the gap filters in place (session state), replacing whatever filters the report had."""
+    _clear(report)
+    gaps = gap_filters(frame, kinds)
+    for column, values in gaps.items():
+        st.session_state[_key(report, column, "mode")] = explore.IS_ANY
+        st.session_state[_key(report, column, "values")] = values
+    st.session_state[f"x_columns::{report}"] = list(gaps)
+    st.session_state[f"x_match::{report}"] = explore.ANY if gaps else explore.EVERY
+
+
+def _filters(report: str, frame: pd.DataFrame,
+             kinds: dict[str, str]) -> tuple[list[explore.Rule], list[str], str]:
+    """The filter builder. Returns the rules, the columns they are on, and how they combine."""
+    is_cs = report == "CS Controls"
+    # No stored column choice means the report is being opened (first visit, or back from another report
+    # or page): start on the gap filters. After that the user's own filters, or none, stay.
+    if is_cs and f"x_columns::{report}" not in st.session_state:
+        _set_gap_filters(report, frame, kinds)
     with st.container(border=True):
-        theme.title("Filters", "Pick the columns to filter by. Rows must match every column; within a column, any "
-                               "of the values you pick counts.")
+        theme.title("Filters", "Pick the columns to filter by, and whether a row must match every one of them or "
+                               "any one. Within a column, any of the values you pick counts."
+                    + (" This report opens on the values that count as a gap." if is_cs else ""))
         columns = [column for column in frame.columns if column in kinds]
         key = f"x_columns::{report}"
         st.session_state[key] = [column for column in st.session_state.get(key, []) if column in columns]
-        left, right = st.columns([5, 1], vertical_alignment="bottom")
-        picked = left.multiselect("Columns to filter by", columns, key=key,
-                                  placeholder="Choose one or more columns, for example Severity, Applications, Title")
-        right.button("Clear filters", key=f"x_clear::{report}", on_click=_clear, args=(report,), width="stretch",
-                     disabled=not picked)
+        match_key = f"x_match::{report}"
+        if st.session_state.get(match_key) not in MATCH_LABELS:
+            st.session_state[match_key] = explore.EVERY
+        widths = [4.2, 1.6, 1, 1] if is_cs else [4.6, 1.6, 1]
+        parts = st.columns(widths, vertical_alignment="bottom")
+        picked = parts[0].multiselect("Columns to filter by", columns, key=key,
+                                      placeholder="Choose one or more columns, for example Severity, Applications, Title")
+        match = parts[1].segmented_control(
+            "Rows must match", list(MATCH_LABELS), format_func=MATCH_LABELS.get, key=match_key,
+            help="Every filter: a row passes only when all the filters below are met. Any filter: one is enough "
+                 "(for example a gap in any control).") or explore.EVERY
+        if is_cs:
+            parts[2].button("Gap filters", key=f"x_gaps::{report}", on_click=_set_gap_filters,
+                            args=(report, frame, kinds), width="stretch",
+                            help="Back to the filters this report opens with: every value that counts as a gap.")
+        parts[-1].button("Clear filters", key=f"x_clear::{report}", on_click=_clear, args=(report,), width="stretch",
+                         disabled=not picked)
         rules = [_rule(report, column, kinds[column]) for column in picked]
         for column in picked:
-            _rule_row(report, frame, column, kinds[column], rules)
-    return rules, picked
+            _rule_row(report, frame, column, kinds[column], rules, match)
+    return rules, picked, match
 
 
 def _excel(frame: pd.DataFrame) -> bytes:
@@ -205,10 +264,11 @@ def render() -> None:
         st.info(f"No {report} data in this scope. Check the sidebar filters, or add the report on the Settings page.")
         return
     kinds = _kinds(report, source)
-    rules, picked = _filters(report, frame, kinds)
+    rules, picked, match = _filters(report, frame, kinds)
 
-    result = frame[explore.apply(frame, rules)]
+    result = frame[explore.apply(frame, rules, match=match)]
     active = [rule for rule in rules if rule.active()]
+    one_is_enough = match == explore.ANY and len(active) > 1
     servers = result["Device Name"].nunique() if "Device Name" in result else 0
     theme.kpis([
         {"label": f"Matching {ROW_NAME[report]}", "value": theme.number(len(result)), "tone": "primary",
@@ -218,12 +278,14 @@ def render() -> None:
         {"label": "Applications", "value": theme.number(result["Applications"].nunique() if "Applications" in result else 0),
          "sub": "in the matching rows"},
         {"label": "Filters in use", "value": str(len(active)),
-         "sub": "none: every row in scope is shown" if not active else "all of them must match"},
+         "sub": "none: every row in scope is shown" if not active
+         else "any one of them is enough" if one_is_enough else "all of them must match"},
     ])
     if active:
-        theme.points([rule.describe() for rule in active])
+        theme.points([("or " if one_is_enough and index else "") + rule.describe()
+                      for index, rule in enumerate(active)])
     if result.empty:
-        st.warning("No row matches all of these filters. Loosen one of them.")
+        st.warning("No row matches these filters. Loosen one of them.")
         return
 
     # on_change="rerun" makes the tabs lazy: only the open tab's table is built.

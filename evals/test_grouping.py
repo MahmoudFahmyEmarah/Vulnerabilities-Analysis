@@ -75,11 +75,12 @@ def mbss() -> pd.DataFrame:
 
 @pytest.fixture()
 def cs() -> pd.DataFrame:
-    def row(server, environment, edr, pam):
+    def row(server, environment, edr, agent):
         return {"Applications": APP, "Device Name": server, "Host Name": f"host-{server[-1]}", "Environment": environment,
                 "Env Source": "Server list", "Antivirus State": "Implemented", "EDR State": edr, "SIEM State": "Implemented",
-                "Vulnerability scan State": "Implemented", "Qualys agent State": "Implemented", "PAM State": pam,
-                "Gaps": int(edr in grouping.GAP_STATES) + int(pam in grouping.GAP_STATES)}
+                "Vulnerability scan State": "Implemented", "Qualys agent State": agent,
+                "Supported OS State": "Not in report", "Attivo State": "Not in report",
+                "Gaps": int(edr in grouping.GAP_STATES) + int(agent in grouping.GAP_STATES)}
     return pd.DataFrame([row("10.0.0.1", DEV, "Implemented", "Implemented"), row("10.0.1.1", PROD, "Gap", "Partial"),
                          row("10.0.1.2", PROD, "Implemented", "Gap")])
 
@@ -168,7 +169,8 @@ def test_mbss_and_cs_tables(mbss, cs):
     fix = grouping.mbss_fix(grouping.with_families(mbss))
     assert "<b>" not in fix["Remediation"].iloc[0] and "as root" in fix["Remediation"].iloc[0]   # no HTML left
     controls = grouping.cs_groups(cs).set_index("Control")
-    assert controls.loc["PAM", ["Gap", "Partial", "Servers"]].tolist() == [1, 1, 2]
+    assert controls.loc["Qualys agent", ["Gap", "Partial", "Servers"]].tolist() == [1, 1, 2]
+    assert "Supported OS" not in controls.index and "Attivo" not in controls.index     # not in this report
     assert controls.loc["EDR", "Servers"] == 1 and "Antivirus" not in controls.index
 
 
@@ -220,7 +222,7 @@ def test_server_table_shows_each_check_per_server(vulns, mbss, cs):
     assert busy["Host name"] == "cache-prod-1" and busy["Environment"] == PROD
     assert busy[["Vulnerabilities", "Past SLA", "Fix groups", "MBSS failed", "CS gaps"]].tolist() == [5, 2, 4, 3, 2]
     assert busy["Kinds of findings"].startswith("Linux kernel updates 2") and "1 more" in busy["Kinds of findings"]
-    assert busy["CS controls missing"] == "EDR, PAM" and busy["Reboot"] == "Yes"
+    assert busy["CS controls missing"] == "EDR, Qualys agent" and busy["Reboot"] == "Yes"
     assert busy["Reboot because"] == "Kernel update"
     clean = table.loc["10.0.1.3"]                                   # in the application, nothing open on it
     assert clean[["Vulnerabilities", "MBSS failed", "CS gaps"]].tolist() == [0, 0, 0] and clean["Reboot"] == "No"
@@ -300,7 +302,7 @@ def test_email_names_no_server_unless_the_sender_asks(vulns, mbss, cs):
     info, analysis = _email(vulns, mbss, cs)
     options = {"scope": APP, "report_dates": {}, "generated_at": NOW}
     for body in (mail.render_html(info, analysis=analysis, **options), mail.render_text(info, analysis=analysis, **options)):
-        assert "Linux kernel updates" in body and "SSH server settings" in body and "PAM" in body
+        assert "Linux kernel updates" in body and "SSH server settings" in body and "Qualys agent" in body
         assert "Install the newest kernel and reboot" in body
         assert "10.0." not in body and "cache-prod-1" not in body and "Someone Important" not in body
     info, analysis = _email(vulns, mbss, cs, servers=True)

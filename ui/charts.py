@@ -3,7 +3,8 @@
 Colour rules (validated for colour-blind safety on a white surface):
 * one measure            -> one purple for every bar
 * severity / criticality -> a single-hue purple ramp, darker = more severe
-* status                 -> purple = fine, red = breached / gap, amber = due soon / exception, gray = not in scope
+* status                 -> purple = fine, red = breached / gap, amber = due soon / exception, grays = not
+                            supported / not in scope / unknown wording
 * environment            -> purple = production, orange = development
 * owner                  -> purple = OS team, teal = application team
 Every chart has hover tooltips, and the same numbers are available in a table on the page. Donuts are
@@ -30,8 +31,8 @@ SEVERITY_ORDER = ["Critical", "High", "Medium", "Low", "Minimal"]
 SEVERITY_COLORS = ["#3A1780", "#5F33B8", "#7F59D3", "#9C7FE0", "#B9A5EA"]
 SLA_ORDER = ["Breached", "Due soon", "Within SLA"]
 SLA_COLORS = [RED, AMBER, PURPLE]
-CS_ORDER = ["Implemented", "Partial", "Gap", "Exception", "Not in scope"]
-CS_COLORS = [PURPLE, PURPLE_LIGHT, RED, AMBER, GRAY]
+CS_ORDER = ["Implemented", "Partial", "Gap", "Exception", "Not supported", "Not in scope", "Unknown"]
+CS_COLORS = [PURPLE, PURPLE_LIGHT, RED, AMBER, "#8E869E", GRAY, "#E6E2EC"]
 ENV_ORDER = ["Production", "Development"]
 ENV_COLORS = [PURPLE, ORANGE]
 TEAL = "#16996B"   # beside PURPLE: checked for colour-blind separation and 3:1 contrast on white

@@ -9,9 +9,16 @@ from tools import reboot
 from ui import charts, components, state, theme
 from workflows import recommend
 
-ROW_COLUMNS = ["Platform", "Applications", "Server Role", "Device Name", "Environment", "Criticality", "Reboot",
-               "OS Family",
-               "Control Description", "Qualys Control ID", "Days Failing", "MBSS Score", "Evaluation Date", "Report Application"]
+# "All rows" as it opens: every field of the report (and what this app adds), long text last. Names of
+# people and the fields that repeat another one (Department Name = Platform) are in the column picker.
+ROW_COLUMNS = ["Platform", "Applications", "Server Role", "Device Name", "Environment", "Criticality", "MBSS Score",
+               "Reboot", "OS Family", "Control Description", "Qualys Control ID", "Source Check ID", "Policy ID",
+               "Days Failing", "Posture Modified Date", "Evaluation Date", "Last Compliance Scan Date Time",
+               "Last Scan Date Time", "VM Integration", "VM Authentication", "Tracking Method", "Overall Status",
+               "Config Scan ID", "Report Application", "Reboot Reason", "Posture Evidence", "Expected Configuration",
+               "Remediation", "RATIONALE"]
+# Per-server facts the report repeats on every row of a server.
+SERVER_FIELDS = ["VM Integration", "VM Authentication", "Tracking Method", "Last Compliance Scan Date Time"]
 FAILING_BUCKETS = [(-1, 30, "0–30"), (30, 90, "31–90"), (90, 180, "91–180"), (180, 365, "181–365"),
                    (365, 10**6, "Over 365")]
 
@@ -36,22 +43,49 @@ def _page_filters(frame: pd.DataFrame, hostnames: dict[str, str]) -> pd.DataFram
     return frame[mask]
 
 
+def _score_counts(frame: pd.DataFrame, by: list[str]) -> pd.DataFrame:
+    """Failed checks per value of the report's MBSS Score ("MBSS Score -1", "MBSS Score 1"), one row per group.
+
+    The report does not say what the score means, so it is counted as it stands and never summed.
+    """
+    if "MBSS Score" not in frame or frame["MBSS Score"].nunique() > 6:
+        return pd.DataFrame(columns=by)
+    score = pd.to_numeric(frame["MBSS Score"], errors="coerce")
+    label = score.map(lambda value: f"MBSS Score {value:g}", na_action="ignore")
+    counts = pd.crosstab([frame[column] for column in by], label).astype(int)
+    counts.columns.name = None
+    return counts[sorted(counts.columns, key=lambda name: float(name.rsplit(" ", 1)[1]))].reset_index()
+
+
+def _joined(values: pd.Series, most: int = 4) -> str:
+    different = sorted(dict.fromkeys(str(value) for value in values.dropna()))
+    return ", ".join(different[:most]) + (f" and {len(different) - most} more" if len(different) > most else "")
+
+
 def _grouped(frame: pd.DataFrame) -> pd.DataFrame:
-    grouped = frame.assign(_reboot=frame[reboot.REBOOT].eq(reboot.YES)).groupby(
-        ["Qualys Control ID", "Control Description"], sort=False, dropna=False).agg(
+    keys = ["Qualys Control ID", "Control Description"]
+    extra = {name: (column, _joined) for name, column in (("Policy", "Policy ID"), ("Source check", "Source Check ID"))
+             if column in frame}
+    grouped = frame.assign(_reboot=frame[reboot.REBOOT].eq(reboot.YES)).groupby(keys, sort=False, dropna=False).agg(
         Criticality=("Criticality", "first"),
         Reboot=("_reboot", "max"),
         Baseline=("OS Family", "first"),
         Servers=("Device Name", "nunique"),
         Applications=("Applications", "nunique"),
         **{"Median days failing": ("Days Failing", "median")},
-    ).reset_index().rename(columns={"Control Description": "Control", "Qualys Control ID": "Control ID"})
+        **extra,
+    ).reset_index()
+    scores = _score_counts(frame, keys)
+    if len(scores.columns) > len(keys):
+        grouped = grouped.merge(scores, on=keys, how="left")
+    grouped = grouped.rename(columns={"Control Description": "Control", "Qualys Control ID": "Control ID"})
     rank = {name: index for index, name in enumerate(charts.SEVERITY_ORDER)}
     grouped["_rank"] = grouped["Criticality"].map(rank).fillna(9)
     grouped = grouped.sort_values(["_rank", "Servers"], ascending=[True, False]).drop(columns="_rank")
     grouped["Reboot"] = grouped["Reboot"].map({True: reboot.YES, False: reboot.NO})
+    score_columns = [column for column in scores.columns if column not in keys]
     return grouped[["Control", "Criticality", "Reboot", "Baseline", "Servers", "Applications", "Median days failing",
-                    "Control ID"]]
+                    *score_columns, "Control ID", *extra]]
 
 
 def _detail(frame: pd.DataFrame, control_id: str, control: str) -> None:
@@ -78,14 +112,17 @@ def _detail(frame: pd.DataFrame, control_id: str, control: str) -> None:
                 st.code(strip_html(first.get("Expected Configuration"))[:3000] or "Not provided.", language=None)
                 st.code(strip_html(first.get("Posture Evidence"))[:3000] or "Not provided.", language=None)
         with right:
-            servers = rows[["Device Name", "Applications", "Environment", "Days Failing", "MBSS Score"]]
+            columns = ["Device Name", "Applications", "Environment", "Days Failing", "MBSS Score",
+                       "Posture Modified Date", "VM Authentication", "Tracking Method"]
+            servers = rows[[column for column in columns if column in rows]]
             st.dataframe(servers.sort_values("Days Failing", ascending=False), hide_index=True, height=330)
     components.recommendation_panel(recommend.MBSS, first.to_dict(), key=f"{control_id}-{control[:60]}", servers=rows)
 
 
 def _tab_controls(frame: pd.DataFrame) -> None:
     grouped = _grouped(frame)
-    st.caption("Select a control to see the affected servers and ask for a fix.")
+    st.caption("Select a control to see the affected servers and ask for a fix. The MBSS Score columns count the "
+               "failed checks by the score the report gives them.")
     event = st.dataframe(grouped, hide_index=True, on_select="rerun", selection_mode="single-row", key="m_grouped",
                          height=380, column_config={"Control": st.column_config.TextColumn(width="large"),
                                                     "Median days failing": st.column_config.NumberColumn(format="%d")})
@@ -100,15 +137,24 @@ def _tab_servers(frame: pd.DataFrame) -> None:
     servers = flags.groupby(["Device Name", "Applications", "Platform", "Environment", "OS Family"], dropna=False).agg(
         **{"Failed checks": ("Control Description", "size"), "Critical": ("_critical", "sum"), "High": ("_high", "sum"),
            "Longest failing (days)": ("Days Failing", "max")}).reset_index()
+    scores = _score_counts(frame, ["Device Name"])
+    if len(scores.columns) > 1:
+        servers = servers.merge(scores, on="Device Name", how="left")
+    facts = [column for column in SERVER_FIELDS if column in frame]
+    if facts:      # what the report says about the scan of the server: the same on each of its rows
+        servers = servers.merge(frame.groupby("Device Name", sort=False)[facts].first().reset_index(),
+                                on="Device Name", how="left")
     servers = components.with_server_reboot(servers, pd.DataFrame(), frame)
-    st.caption("Reboot says whether closing any of the server's failed checks ends in a reboot, and why.")
+    st.caption("Reboot says whether closing any of the server's failed checks ends in a reboot, and why. The MBSS "
+               "Score columns count the server's failed checks by the score the report gives them.")
     components.capped_table(servers.sort_values("Critical", ascending=False), "m_servers", "mbss_by_server.csv",
                             height=420, column_config={"Reboot": st.column_config.TextColumn(help=components.REBOOT_HELP)})
 
 
 def _tab_rows(frame: pd.DataFrame) -> None:
-    columns = [c for c in ROW_COLUMNS if c in frame.columns]
-    components.capped_table(frame[columns], "m_rows", "mbss_failed_checks.csv", height=420)
+    st.caption("Every field of the report, one row per failed check. Evidence, expected configuration, remediation "
+               "and rationale are shortened here and complete in the download.")
+    components.field_table(frame, "m_rows", "mbss_failed_checks.csv", ROW_COLUMNS, height=420)
 
 
 def render() -> None:

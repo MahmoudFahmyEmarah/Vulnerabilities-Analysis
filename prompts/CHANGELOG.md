@@ -2,6 +2,11 @@
 
 Prompts are code. Record every change here with the date and the reason, so a bad change can be rolled back.
 
+## 2026-12-10 — v1.4
+- `templates/remediation_cs_control.md`: the list of controls follows the gap rules now used by the dashboard:
+  Supported OS (the report's "Obsolete OS: Yes") and Attivo are added, PAM is removed (it no longer counts
+  as a gap), and a blank Qualys agent status is described as a gap.
+
 ## 2026-11-30 — v1.3
 - `system/classifier.md`: the model is told to decide by how a finding is fixed (OS update channel or settings
   versus upgrading a product), and each title may now carry an `[evidence: ...]` note from the scan result
