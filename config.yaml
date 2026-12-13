@@ -20,6 +20,11 @@ app:
     R-studio: R-Studio
     DataIku: Dataiku
   cache_dir: .cache
+  # The company logo on the sign-in page and at the top of the sidebar: an .svg, .png, .jpg or .webp file.
+  # Without this line the app looks for assets/stc_logo.svg (then .png, .jpg, .webp); with no file at all
+  # it shows the company name as text.
+  company: stc
+  logo: assets/stc_logo.svg
 
 llm:
   # Admins list the model endpoints on the Settings page (OpenAI-compatible or Command A style), in the

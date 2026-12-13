@@ -1,7 +1,8 @@
 """Filter any report table by one or several values per column, the way a spreadsheet filter does.
 
-A filter is a list of rules, one per column. Rows must pass every rule (AND); inside a rule,
-several values or search words are alternatives (OR). What a rule can do depends on the column:
+A filter is a list of rules, one per column. Rows must pass every rule (AND) or, when asked, any
+one of them (OR); inside a rule, several values or search words are alternatives (OR). What a rule
+can do depends on the column:
 
 * values   a column with a manageable number of different values: is any of / is none of a picked
            list, or contains / does not contain some text;
@@ -29,6 +30,7 @@ PICK_MODES = (IS_ANY, IS_NONE, HAS_ANY, HAS_NONE)      # conditions that take a 
 MODES = {VALUES: [IS_ANY, IS_NONE, CONTAINS, NOT_CONTAINS], LIST: [HAS_ANY, HAS_NONE, CONTAINS, NOT_CONTAINS],
          TEXT: [CONTAINS, NOT_CONTAINS], NUMBER: [BETWEEN], DATE: [BETWEEN]}
 BLANK = "(blank)"
+EVERY, ANY = "every", "any"        # how the rules combine: a row passes every rule, or at least one
 
 MAX_VALUES = 5000          # more different values than this: search by text instead of picking from a list
 MAX_VALUE_LENGTH = 200     # longer values than this are free text, not something to pick from a list
@@ -185,13 +187,22 @@ def rule_mask(frame: pd.DataFrame, rule: Rule) -> pd.Series:
     return inside | (values.isna() if rule.include_blank else False)
 
 
-def apply(frame: pd.DataFrame, rules: Iterable[Rule], skip: str | None = None) -> pd.Series:
-    """True for the rows that pass every rule. ``skip`` leaves one column's rule out, which is how the
-    list of values offered for that column is narrowed by the other columns only."""
+def apply(frame: pd.DataFrame, rules: Iterable[Rule], skip: str | None = None, match: str = EVERY) -> pd.Series:
+    """True for the rows that pass every rule, or with ``match=ANY`` at least one rule that is in use
+    (rules that are not in use never narrow anything). ``skip`` leaves one column's rule out, which is how
+    the list of values offered for that column is narrowed by the other columns only."""
+    rules = [rule for rule in rules if rule.column != skip]
+    if match == ANY:
+        active = [rule for rule in rules if rule.active() and rule.column in frame.columns]
+        if not active:
+            return pd.Series(True, index=frame.index)
+        mask = pd.Series(False, index=frame.index)
+        for rule in active:
+            mask |= rule_mask(frame, rule)
+        return mask
     mask = pd.Series(True, index=frame.index)
     for rule in rules:
-        if rule.column != skip:
-            mask &= rule_mask(frame, rule)
+        mask &= rule_mask(frame, rule)
     return mask
 
 

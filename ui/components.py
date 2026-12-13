@@ -9,10 +9,11 @@ import streamlit as st
 import settings
 from agents import base_agent
 from agents.base_agent import AgentError
+from guardrails.input_checks import strip_html
 from memory.knowledge_base import KnowledgeBase
 from tools import reboot, server_search
 from ui import state, theme
-from workflows import playbook, recommend
+from workflows import export, playbook, recommend
 
 _RESTART = {"none": ("No restart", "gray"), "service": ("Service restart", "orange"), "host": ("Host reboot", "red")}
 
@@ -36,12 +37,47 @@ REBOOT_HELP = ("Whether the fix ends in a server reboot. Yes for kernel updates,
                "the report or a stored AI recommendation says so. Everything else needs at most a service restart.")
 
 
-def reboot_filter(where: Any, frame: pd.DataFrame, key: str) -> pd.Series:
+SERVER_REBOOT = "Server reboot"
+SERVER_REBOOT_HELP = ("Whether the server needs a reboot for any of its open findings in the sidebar scope: a "
+                      "vulnerability, a failed MBSS check, or an obsolete operating system in the CS Controls "
+                      "report. It is the same on every row of a server. The Reboot column beside it is about "
+                      "the row itself.")
+REBOOT_COLUMNS = {"Reboot": st.column_config.TextColumn(help=REBOOT_HELP),
+                  SERVER_REBOOT: st.column_config.TextColumn(help=SERVER_REBOOT_HELP)}
+
+
+def reboot_filter(where: Any, frame: pd.DataFrame, key: str, column: str = reboot.REBOOT, label: str = "Reboot",
+                  help: str = REBOOT_HELP) -> pd.Series:
     """A "Reboot" choice in ``where``; returns which rows of ``frame`` match it (all when nothing is picked)."""
-    picked = where.pills("Reboot", REBOOT_CHOICES, key=key, help=REBOOT_HELP)
-    if not picked or reboot.REBOOT not in frame:
+    picked = where.pills(label, REBOOT_CHOICES, key=key, help=help)
+    if not picked or column not in frame:
         return pd.Series(True, index=frame.index)
-    return frame[reboot.REBOOT].eq(reboot.YES if picked == REBOOT_CHOICES[0] else reboot.NO)
+    return frame[column].eq(reboot.YES if picked == REBOOT_CHOICES[0] else reboot.NO)
+
+
+def servers_to_reboot(data: Any) -> set[str]:
+    """Servers in the sidebar scope that need a reboot for any open finding, whichever report it is in."""
+    vulns, mbss, cs, _ = state.filtered(data)
+    return reboot.servers_needing_reboot(vulns, mbss, cs)
+
+
+def reboot_columns_after(frame: pd.DataFrame, after: str = "Environment") -> pd.DataFrame:
+    """``frame`` with its reboot columns moved right after ``after``, so they show without scrolling sideways."""
+    moved = [column for column in (reboot.REBOOT, SERVER_REBOOT, "Reboot because") if column in frame]
+    rest = [column for column in frame.columns if column not in moved]
+    position = rest.index(after) + 1 if after in rest else len(rest)
+    return frame[rest[:position] + moved + rest[position:]]
+
+
+def flag_server_reboot(frame: pd.DataFrame, needing: set[str], server: str = "Device Name") -> pd.DataFrame:
+    """``frame`` with the Server reboot column (Yes / No), placed after Reboot when the frame has one."""
+    if server not in frame:
+        return frame
+    flags = frame[server].isin(needing).map({True: reboot.YES, False: reboot.NO})
+    out = frame.drop(columns=SERVER_REBOOT, errors="ignore")
+    position = list(out.columns).index(reboot.REBOOT) + 1 if reboot.REBOOT in out else len(out.columns)
+    out.insert(position, SERVER_REBOOT, flags)
+    return out
 
 
 def reboot_badge(needed: bool) -> tuple[str, str]:
@@ -49,9 +85,9 @@ def reboot_badge(needed: bool) -> tuple[str, str]:
 
 
 def with_server_reboot(table: pd.DataFrame, vulns: pd.DataFrame, mbss: pd.DataFrame,
-                       server: str = "Device Name") -> pd.DataFrame:
+                       server: str = "Device Name", cs: pd.DataFrame | None = None) -> pd.DataFrame:
     """A per-server table with Reboot (Yes / No) and Reboot because, from the rows given."""
-    why = reboot.server_flags(vulns, mbss).set_index("Device Name")["Reboot because"].to_dict()
+    why = reboot.server_flags(vulns, mbss, cs=cs).set_index("Device Name")["Reboot because"].to_dict()
     return table.assign(**{"Reboot": table[server].map(lambda name: reboot.YES if name in why else reboot.NO),
                            "Reboot because": table[server].map(lambda name: why.get(name, ""))})
 
@@ -71,6 +107,58 @@ def capped_table(frame: pd.DataFrame, key: str, download_name: str, **kwargs: An
         left.caption(f"Showing the first {limit:,} of {len(frame):,} rows. The download has all of them.")
     # The CSV is built only when the button is clicked, so large tables do not slow every rerun.
     right.download_button("Download CSV", lambda: frame.to_csv(index=False).encode("utf-8-sig"),
+                          file_name=download_name, mime="text/csv", key=f"{key}-download", width="stretch")
+    return event
+
+
+LONG_TEXT = 200    # characters of a long cell shown in a table; the download keeps all of it
+
+
+def _clipped(frame: pd.DataFrame) -> pd.DataFrame:
+    """The rows as shown: long text (scan evidence, remediation) without HTML and cut to LONG_TEXT characters."""
+    out = frame.copy()
+    for column in out.columns:
+        if not (pd.api.types.is_string_dtype(out[column]) or out[column].dtype == object):
+            continue
+        text = out[column].astype("string")
+        if not text.str.len().gt(LONG_TEXT).any():
+            continue
+        text = text.map(strip_html, na_action="ignore").astype("string")
+        long = text.str.len().gt(LONG_TEXT).fillna(False)
+        out[column] = text.mask(long, text.str.slice(0, LONG_TEXT).str.rstrip() + "…")
+    return out
+
+
+def field_table(frame: pd.DataFrame, key: str, download_name: str, default: list[str], *,
+                label: str = "Columns to show", **kwargs: Any) -> Any:
+    """A table over every field of ``frame`` with a column picker: ``default`` columns first, the rest on request.
+
+    Columns that hold nothing are not offered. Long text is cut in the table (LONG_TEXT) and complete in
+    the download; names of people are shown but left out of the download, as in Export to Excel.
+    Returns the table's event.
+    """
+    filled = [column for column in frame.columns if frame[column].notna().any()]
+    first = [column for column in default if column in filled]
+    options = first + [column for column in filled if column not in first]
+    shown = st.multiselect(label, options, default=first, key=f"{key}-columns",
+                           help="Every field of the report is listed here. Long text is shortened in the table; "
+                                "the download has it in full.")
+    if not shown:
+        st.info("Pick at least one column to show.")
+        return None
+    limit = int(settings.load_config()["ui"]["max_table_rows"])
+    event = st.dataframe(_clipped(frame[shown].head(limit)), hide_index=True, key=key, **kwargs)
+    staff = [column for column in shown if column in export.STAFF_COLUMNS]
+    download = frame[[column for column in shown if column not in staff]]
+    left, right = st.columns([3, 1])
+    notes = []
+    if len(frame) > limit:
+        notes.append(f"Showing the first {limit:,} of {len(frame):,} rows. The download has all of them.")
+    if staff:
+        notes.append(f"Names of people ({', '.join(staff)}) are left out of the download.")
+    if notes:
+        left.caption(" ".join(notes))
+    right.download_button("Download CSV", lambda: download.to_csv(index=False).encode("utf-8-sig"),
                           file_name=download_name, mime="text/csv", key=f"{key}-download", width="stretch")
     return event
 

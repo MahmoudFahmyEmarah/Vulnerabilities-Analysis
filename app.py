@@ -9,7 +9,7 @@ import streamlit as st
 import settings
 from agents import gateway
 from tools import auth
-from ui import account, state, theme
+from ui import account, brand, state, theme
 from ui.views import (application, cs_controls, email_report, explore, login, mbss, overview, remote, schedule,
                       settings_page, trends, users, vulnerabilities)
 
@@ -43,6 +43,7 @@ if user["role"] == auth.ADMIN:   # platform owners never get these two pages
 state.set_pages(pages)
 page = st.navigation(list(pages.values()), position="top")
 
+brand.sidebar_logo()
 data = state.load()
 state.sidebar_filters(data)
 with st.sidebar:

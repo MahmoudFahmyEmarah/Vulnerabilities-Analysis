@@ -7,7 +7,7 @@ import pandas as pd
 import streamlit as st
 
 import settings
-from tools import app_inventory, auth, environment as env, grouping, reboot
+from tools import app_inventory, auth, data_loader as dl, environment as env, grouping, reboot
 from tools.saudi_calendar import SaudiCalendar
 from ui import account, app_scope, charts, components, handoff, state, theme
 from ui.views import schedule as schedule_view
@@ -16,7 +16,8 @@ from workflows import schedule as workflow
 
 TOPICS = ["Vulnerabilities", "MBSS", "CS controls"]
 _RESTART_TONE = {"Host reboot": "red", "Service restart": "orange", "No restart": "gray", "–": "gray"}
-_CS_TONE = {"Implemented": "", "Partial": "orange", "Gap": "red", "Exception": "gray", "Not in scope": "gray"}
+_CS_TONE = {"Implemented": "", "Partial": "orange", "Gap": "red", "Exception": "gray", "Not in scope": "gray",
+            "Not supported": "gray", "Unknown": "gray"}
 _LEVEL_TONE = {"Low": "gray", "Medium": "orange", "High": "red"}
 
 
@@ -213,7 +214,8 @@ def _server_detail(address: str, summary: pd.Series, vulns: pd.DataFrame, mbss: 
         else:
             row = cs[cs["Device Name"] == address].iloc[0]
             theme.badges([(f"{control}: {row.get(f'{control} State')}", _CS_TONE.get(row.get(f"{control} State"), "gray"))
-                          for control in grouping.CS_CONTROLS if f"{control} State" in row.index])
+                          for control in grouping.CS_CONTROLS
+                          if row.get(f"{control} State") not in (None, dl.NOT_REPORTED)])
             for control in grouping.cs_gap_names(row):
                 st.markdown(f"- **{control}.** {grouping.CS_FIX.get(control, '')}")
     st.caption("For an AI recommendation that covers a whole group, open the group under **By issue group**.")
@@ -335,11 +337,13 @@ def _tab_schedule(application: str, vulns: pd.DataFrame, mbss: pd.DataFrame, cs:
 def _read_upload(application: str) -> tuple[pd.DataFrame | None, list[str]]:
     """The server list the user is offering: an uploaded sheet, or pasted addresses."""
     left, right = st.columns(2)
+    revision = st.session_state.get("a_inventory_rev", 0)     # a new number empties both boxes after a save
     uploaded = left.file_uploader("Upload the server list (.xlsx or .csv)", type=["xlsx", "xlsm", "csv"],
-                                  key=f"a_inventory_file::{application}",
+                                  key=f"a_inventory_file::{application}::{revision}",
                                   help="One row per server. It needs a column of IP addresses; columns named Host "
                                        "name, Environment (production or development) and Role are read too.")
-    pasted = right.text_area("or paste the server addresses", key=f"a_inventory_text::{application}", height=110,
+    pasted = right.text_area("or paste the server addresses", key=f"a_inventory_text::{application}::{revision}",
+                             height=110,
                              placeholder="One address per line, or any text that contains them")
     left.download_button("Download a template", app_inventory.template(), file_name="application_inventory_template.csv",
                          mime="text/csv", key=f"a_inventory_template::{application}")
@@ -353,17 +357,155 @@ def _read_upload(application: str) -> tuple[pd.DataFrame | None, list[str]]:
     return None, []
 
 
+def _can_decide() -> bool:
+    """Who may confirm waiting servers and make a list the source of truth."""
+    return account.is_admin() or not auth.enabled()
+
+
+def _upload_limit(application: str, truth: bool) -> set[str] | None:
+    """The applications whose servers the signed-in user may add to this list without an admin (None: any).
+
+    For a list that is the source of truth every page follows it, so a limited user adds only servers the
+    reports already give this application (or do not know); anything else waits for an admin.
+    """
+    access = account.access()
+    if access is None:
+        return None
+    return {application} if truth else set(access["applications"])
+
+
+def _waiting_note(count: int, truth: bool) -> str:
+    if truth:
+        return (f"{count:,} of these servers are filed under another application in the reports. This list is the "
+                "source of truth for every page, so they are stored and wait for an admin to confirm them; the "
+                "others count at once.")
+    return (f"{count:,} of these servers belong, in the reports, to applications outside your account's limit. "
+            "They are stored and wait for an admin to confirm them; the others count at once.")
+
+
+def _edit_list(application: str, chosen: app_scope.Scope, stored: pd.DataFrame, listing: pd.DataFrame) -> None:
+    """The stored list as a table that can be edited in place: change a cell, add a row, delete rows."""
+    columns = app_inventory.UPLOAD_COLUMNS
+    active = stored[stored["Status"] == app_inventory.ACTIVE]
+    if len(chosen.listed) != len(active):    # some rows do not count for this user: saving would drop them
+        st.dataframe(listing[columns + [app_scope.LISTED_IN]], hide_index=True, height=min(260, 38 + 35 * len(listing)))
+        st.caption("This list has servers your account cannot see, so it cannot be edited here. Replace it with "
+                   "an upload below, or ask an admin.")
+        return
+    revision = st.session_state.get("a_inventory_rev", 0)
+    shown = listing[columns + [app_scope.LISTED_IN]].reset_index(drop=True)
+    shown["Environment"] = shown["Environment"].where(shown["Environment"].astype(str).ne(""), None)
+    edited = st.data_editor(
+        shown, num_rows="dynamic", hide_index=True, key=f"a_inventory_edit::{application}::{revision}",
+        height=min(330, 74 + 35 * len(shown)), disabled=[app_scope.LISTED_IN],
+        column_config={
+            "IP": st.column_config.TextColumn(required=True, help="The server's IPv4 address."),
+            "Environment": st.column_config.SelectboxColumn(options=[env.PROD, env.DEV],
+                                                            help="Empty: the dashboard's own rules decide."),
+            app_scope.LISTED_IN: st.column_config.TextColumn(help="Filled in after saving.")})
+    before = shown[columns].fillna("").astype(str)
+    after = edited[columns].fillna("").astype(str)
+    after = after.assign(**{column: after[column].str.strip() for column in columns})
+    after = after[app_inventory.filled_rows(after)].reset_index(drop=True)
+    if after.equals(before):
+        st.caption("Edit a cell, add a server in the empty row at the bottom, or tick rows and delete them. "
+                   "Nothing is stored until you save.")
+        return
+    invalid = app_inventory.invalid_addresses(after["IP"])
+    if invalid:
+        st.error("Not a valid IPv4 address: " + ", ".join(invalid[:5]) + (" …" if len(invalid) > 5 else ""))
+        return
+    try:
+        servers, notes = app_inventory.clean_rows(after)
+    except app_inventory.InventoryError as error:
+        st.error(f"{error} To delete the whole list, use Remove the inventory below.")
+        return
+    for note in notes:
+        st.caption(f":material/info: {note}")
+    known = app_scope.report_applications(state.everything())
+    waiting = app_inventory.needs_confirmation(servers, known, _upload_limit(application, chosen.truth))
+    added, removed = set(servers["IP"]) - set(before["IP"]), set(before["IP"]) - set(servers["IP"])
+    st.caption(f"Not saved yet: {len(servers):,} server(s) in the list, {len(added):,} added, {len(removed):,} removed."
+               + (" Every page follows this list, so the change shows everywhere after saving." if chosen.truth else ""))
+    if waiting:
+        st.warning(_waiting_note(len(waiting), chosen.truth), icon=":material/hourglass_top:")
+    save, discard, _ = st.columns([1.3, 1.3, 4])
+    if save.button("Save the changes", type="primary", icon=":material/save:", width="stretch",
+                   key=f"a_inventory_edit_save::{application}"):
+        rows = app_inventory.save(application, servers, account.name() or "the dashboard user", waiting,
+                                  confirmed=account.access() is None, keep_waiting=True)
+        auth.audit("application inventory edited", account.name(), application=application, servers=len(rows),
+                   added=len(added), removed=len(removed), waiting=len(waiting))
+        st.session_state.update(
+            a_inventory_message=f"Saved: {len(added):,} server(s) added, {len(removed):,} removed"
+                                + (f"; {len(waiting):,} wait for an admin." if waiting else "."),
+            a_inventory_open=True, a_inventory_rev=revision + 1)
+        st.rerun()
+    if discard.button("Discard the changes", width="stretch", key=f"a_inventory_edit_discard::{application}"):
+        st.session_state.update(a_inventory_open=True, a_inventory_rev=revision + 1)
+        st.rerun()
+
+
+def _truth_block(application: str, chosen: app_scope.Scope) -> None:
+    """Whether this list is the application's source of truth, what that changes, and the switch for admins."""
+    known = app_scope.report_applications(state.everything())
+    moving_in = [address for address in chosen.comparison.get("inventory_only", ()) if address in known]
+    moving_out = chosen.comparison.get("report_only", ())
+    bucket = app_inventory.not_listed(application)
+    with st.container(border=True):
+        theme.title("Source of truth", "Whether every page takes this application's servers from this list")
+        if chosen.truth:
+            theme.badges([("This list is the source of truth", "solid")])
+            st.caption(f"Every page takes the servers of {application} from this list, not from the reports' "
+                       f"label. {len(moving_in):,} server(s) the reports file under another application count as "
+                       f"{application}. {len(moving_out):,} server(s) the reports file under {application} that the "
+                       f"list leaves out are shown as “{bucket}”: they stay visible, they just no longer count as "
+                       "this application. A server added later that the reports file under another application "
+                       "counts once an admin has confirmed it.")
+        else:
+            theme.badges([("The reports are the source of truth", "gray")])
+            st.caption("Today this list is a choice on this page, Fix Schedule and Email report (Servers from, "
+                       "above); every other page files servers as the reports do. As the source of truth, every "
+                       f"page would take the servers of {application} from this list: {len(moving_in):,} server(s) "
+                       f"would move in from other applications, and {len(moving_out):,} the list leaves out would "
+                       f"be shown as “{bucket}”.")
+        if not _can_decide():
+            st.caption("Only an admin can change this.")
+            return
+        label = "Stop using it as the source of truth" if chosen.truth else "Make it the source of truth"
+        if st.button(label, type="secondary" if chosen.truth else "primary", icon=":material/verified:",
+                     key=f"a_inventory_truth::{application}"):
+            try:
+                app_inventory.set_truth(application, not chosen.truth, account.name() or "admin")
+            except app_inventory.InventoryError as error:
+                st.error(str(error))
+                return
+            auth.audit("application inventory source of truth", account.name(), application=application,
+                       on=not chosen.truth)
+            st.session_state.update(
+                a_inventory_message=(f"The inventory of {application} is now the source of truth: every page takes "
+                                     "its servers from this list." if not chosen.truth else
+                                     f"The reports are the source of truth for {application} again."),
+                a_inventory_open=True)
+            st.session_state.pop(f"a_source::{application}", None)
+            st.rerun()
+
+
 def _inventory_panel(application: str, chosen: app_scope.Scope) -> None:
-    """Upload, review and remove the application's own server list; admins confirm rows that wait."""
+    """Upload, edit and remove the application's own server list; admins confirm rows that wait and decide
+    whether the list is the application's source of truth."""
     stored = app_inventory.servers_of(application, active_only=False)
     title = (f"Application server inventory · {len(chosen.listed):,} server(s) stored" if chosen.has_inventory
              else "Application server inventory · none stored yet")
+    if chosen.truth:
+        title += " · source of truth"
     with st.expander(title, icon=":material/inventory_2:", expanded=bool(st.session_state.pop("a_inventory_open", False))):
         st.caption("When the reports file a server under the wrong application, leave one out or still list one "
                    "that has left, upload this application's own server list here. It is stored in "
                    f"{app_inventory.inventory_file().name} and stays the reference until it is replaced. Then choose "
                    "above, under Servers from, whether this application's servers come from the report, from this "
-                   "inventory or from both.")
+                   "inventory or from both. An admin can also make the list the source of truth, so that every "
+                   "page uses it.")
         message = st.session_state.pop("a_inventory_message", None)
         if message:
             st.success(message, icon=":material/check_circle:")
@@ -378,12 +520,12 @@ def _inventory_panel(application: str, chosen: app_scope.Scope) -> None:
                        "does not list them.")
             latest = stored.iloc[-1]
             listing = chosen.listed.assign(**{app_scope.LISTED_IN: chosen.listed["IP"].map(chosen.listed_in)})
-            st.dataframe(listing[["IP", "Host name", "Environment", "Role", app_scope.LISTED_IN]], hide_index=True,
-                         height=min(260, 38 + 35 * len(listing)))
+            _edit_list(application, chosen, stored, listing)
             if compared["report_only"]:
                 with st.expander(f"The {len(compared['report_only']):,} server(s) only the report lists"):
                     st.code(", ".join(compared["report_only"]), language=None, wrap_lines=True)
             st.caption(f"Stored by {latest['Uploaded by']} on {latest['Uploaded at']}.")
+            _truth_block(application, chosen)
 
         if not chosen.waiting.empty:
             count = len(chosen.waiting)
@@ -392,7 +534,7 @@ def _inventory_panel(application: str, chosen: app_scope.Scope) -> None:
                        icon=":material/hourglass_top:")
             st.dataframe(chosen.waiting[["IP", "Host name", "Uploaded by", "Uploaded at"]], hide_index=True,
                          height=min(220, 38 + 35 * count))
-            if account.is_admin() or not auth.enabled():
+            if _can_decide():
                 yes, no, _ = st.columns([1.3, 1.3, 4])
                 if yes.button("Confirm them", type="primary", key=f"a_inventory_confirm::{application}", width="stretch"):
                     done = app_inventory.confirm(application, chosen.waiting["IP"], account.name() or "admin")
@@ -414,16 +556,14 @@ def _inventory_panel(application: str, chosen: app_scope.Scope) -> None:
                 st.caption(f":material/info: {note}")
             access = account.access()
             known = app_scope.report_applications(state.everything())
-            waiting = app_inventory.needs_confirmation(servers, known, None if access is None else access["applications"])
+            waiting = app_inventory.needs_confirmation(servers, known, _upload_limit(application, chosen.truth))
             elsewhere = [address for address in servers["IP"] if known.get(address) not in (None, application)]
             unknown = [address for address in servers["IP"] if address not in known]
             st.dataframe(servers, hide_index=True, height=min(240, 38 + 35 * len(servers)))
             st.caption(f"{len(servers):,} server(s) read. Filed under another application in the reports: "
                        f"{len(elsewhere):,}. Not in the loaded reports at all: {len(unknown):,}.")
             if waiting:
-                st.warning(f"{len(waiting):,} of these servers belong, in the reports, to applications outside your "
-                           "account's limit. They are stored and wait for an admin to confirm them; the others "
-                           "count at once.", icon=":material/hourglass_top:")
+                st.warning(_waiting_note(len(waiting), chosen.truth), icon=":material/hourglass_top:")
             if st.button(f"Save as the inventory of {application}", type="primary", icon=":material/save:",
                          key=f"a_inventory_save::{application}"):
                 rows = app_inventory.save(application, servers, account.name() or "the dashboard user", waiting,
@@ -431,16 +571,15 @@ def _inventory_panel(application: str, chosen: app_scope.Scope) -> None:
                 auth.audit("application inventory saved", account.name(), application=application, servers=len(rows),
                            waiting=len(waiting))
                 active = len(rows) - len(waiting)
-                if active:
+                if active and not chosen.truth:
                     app_scope.remember(application, app_scope.BOTH if app_scope.remembered(application) == app_scope.REPORT
                                        else app_scope.remembered(application))
                 st.session_state.update(
                     a_inventory_message=f"Saved {len(rows):,} server(s) as the inventory of {application}"
                                         + (f"; {len(waiting):,} wait for an admin." if waiting else ".")
-                                        + (" Servers from is now set to Both." if active else ""),
-                    a_inventory_open=True)
-                for key in (f"a_inventory_text::{application}", f"a_source::{application}"):
-                    st.session_state.pop(key, None)
+                                        + (" Servers from is now set to Both." if active and not chosen.truth else ""),
+                    a_inventory_open=True, a_inventory_rev=st.session_state.get("a_inventory_rev", 0) + 1)
+                st.session_state.pop(f"a_source::{application}", None)
                 st.rerun()
 
         if not stored.empty:
@@ -450,7 +589,7 @@ def _inventory_panel(application: str, chosen: app_scope.Scope) -> None:
                                  key=f"a_inventory_download::{application}", width="stretch")
             with right.popover("Remove the inventory", icon=":material/delete:", width="stretch"):
                 st.write(f"Delete the stored server list of {application}? Its servers then come from the report "
-                         "again.")
+                         "again" + (", on every page." if chosen.truth else "."))
                 if st.button("Yes, remove it", key=f"a_inventory_remove::{application}"):
                     done = app_inventory.remove(application)
                     auth.audit("application inventory removed", account.name(), application=application, servers=done)

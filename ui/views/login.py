@@ -1,19 +1,25 @@
-"""Sign-in page: the only page shown until a user has signed in."""
+"""Sign-in page: the only page shown until a user has signed in.
+
+Left: what the dashboard is, with the animated picture (ui/brand.py). Right: the company logo over the
+sign-in form. Nothing from the reports is loaded or shown here.
+"""
 from __future__ import annotations
 
 import streamlit as st
 
 import settings
 from tools import auth
-from ui import account, theme
+from ui import account, brand
 
 
 def render() -> None:
     config = settings.load_config()["app"]
-    _, middle, _ = st.columns([1, 1.4, 1])
-    with middle:
-        theme.hero("Security posture · " + config.get("team", ""), config.get("title", "Security Posture Dashboard"),
-                   "Sign in to continue.")
+    _, body, _ = st.columns([0.35, 4, 0.35])
+    panel, form = body.columns([1.2, 1], gap="large", vertical_alignment="center")
+    with panel:
+        st.html(brand.login_panel(config.get("title", "Security Posture Dashboard"), config.get("team", "")))
+    with form:
+        st.html(brand.login_header())
         notice = st.session_state.pop("auth_notice", "")
         if notice:
             st.info(notice)

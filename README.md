@@ -4,7 +4,8 @@ One place to track three security checks for the platform's servers, with AI hel
 
 - **Vulnerabilities** — open Qualys findings, SLA status, split into OS issues and application issues
 - **MBSS** — failed Minimum Baseline Security Standard controls
-- **CS Controls** — coverage of antivirus, EDR, SIEM, vulnerability scanning, the Qualys agent and PAM
+- **CS Controls** — cybersecurity control gaps per server: obsolete OS, vulnerability scan, EDR, antivirus, SIEM,
+  Attivo and the Qualys agent
 - **Application view** — one application server by server: what is open on each server in all three checks,
   similar findings grouped by the fix that closes them, with the schedule and the email one click away
 - **Trends** — what changed since last week (new, fixed, still open, not rescanned) and the weekly trend
@@ -122,6 +123,21 @@ How the environment of a server is decided, strongest first: the override file, 
 the application name in the latest reports (Prod / DR / NonProd / Dev ...), then the team server list
 (`MS_All_servers.xlsx`). If nothing is known, the server is treated as **production**.
 
+### Company logo and the sign-in page
+
+The sign-in page shows the company logo over the sign-in form, beside an animated picture of what the dashboard
+does: servers are scanned, their findings turn from red to amber to green, and the shield closes. After sign-in
+the logo sits at the top of the sidebar on every page.
+
+The logo is a file you add, because the app never redraws it: put the official one at **`assets/stc_logo.svg`**
+(or `.png`, `.jpg`, `.webp`), or name another file under `app.logo` in `config.yaml`. Use the version made for a
+light background. Until a file is there, both places show the company name (`app.company`) as text. Details:
+`assets/README.md`.
+
+The animation is one small picture moved by CSS only: no script, nothing loaded from the internet (it works on an
+airgapped CML), nothing from the reports in it, and it stands still for people whose system asks for reduced
+motion. It lives in `ui/brand.py`.
+
 ### Who fixes a finding: OS team or application team
 
 Each finding title is given an owner and a confidence:
@@ -137,6 +153,50 @@ confirms; **Medium** for a rule with nothing to confirm it, or a model label; **
 scan result gives no hint, or when the scan result contradicts the rule. Low-confidence titles are listed on the
 Settings page to label by hand or to send to the model. For titles that return every month, add a custom rule.
 
+### What counts as a CS control gap
+
+A server has a gap when the CS Controls report says one of these, and only then (`CS_GAP_VALUES` in
+`tools/data_loader.py`):
+
+| Report column | A gap when it says | Name in the app |
+|---|---|---|
+| Obsolete OS | Yes | Supported OS |
+| VM Integration | Not Reachable, Scanned without Authentication | Vulnerability scan |
+| EDR Server | Not Implemented | EDR |
+| Antivirus | Not Implemented | Antivirus |
+| SIEM | Not Implemented | SIEM |
+| Attivo | Not Implemented | Attivo |
+| Qualys Agent | Not Implemented, or a blank cell | Qualys agent |
+
+Wording is compared without regard to case, and "Not Rechable" (as the report spells it) counts as Not Reachable.
+Everything else is shown with its own state and is not counted: *Implemented*, *Exception* ("Open with
+Exception"), *Not supported* ("Not supported and No Alternative Control Implemented"), *Not in scope* ("Not
+Applicable", "Out of Scope") and *Unknown* for wording the app has not seen, which the CS Controls page lists.
+A gap whose score is between 0 and 1 is shown as *Partial* and still counts.
+
+- **PAM-NIAM-ISE** and its score are shown in every table but are not a gap. To count a control again, add it to
+  `CS_CONTROLS` and `CS_GAP_VALUES`.
+- **Obsolete OS** and **Attivo** are not in every report. A control whose column is missing is left out of the
+  counts and charts, and is counted from the first report that has the column. The Trends page marks its gaps
+  "Control not in last week's report" in that first week.
+- Changing the list re-reads the report files once (about half a minute for the vulnerability report).
+
+The CS Controls page has a *What counts as a gap* panel with these rules and the number of servers behind each.
+
+### Every field of the reports in the tables
+
+- **CS Controls › Servers**: where the server is, its gaps, then what the report says for every control and its
+  score (AV Score, EDR Score, SIEM Score, VM Score, PAM Score), EDR Source and PAM-NIAM-ISE. *Columns to show*
+  adds the state worked out per control and the remaining fields.
+- **MBSS › All rows**: every field, including MBSS Score, Source Check ID, Policy ID, Config Scan ID, Tracking
+  Method, VM Integration, VM Authentication, the scan dates, Posture Evidence, Expected Configuration,
+  Remediation and Rationale. Long text is cut to 200 characters in the table and complete in the download.
+  *Controls (grouped)* and *By server* count the failed checks per value of MBSS Score; the report does not say
+  what the score means, so it is counted as it stands and never added up.
+- Names of people can be shown in a table but are left out of its download, as in Export to Excel.
+- The Excel export's detail sheets carry the same fields (statuses and scores for CS, MBSS Score and the scan
+  fields for MBSS).
+
 ### Exploring the data: filter by any column
 
 The **Explore data** page filters any of the three reports the way a spreadsheet filter does, across the whole
@@ -145,8 +205,11 @@ report at once:
 - pick a report, then the columns to filter by;
 - for each column choose one or several values (each value shows how many rows hold it), or switch the condition
   to *is none of*, *contains* or *does not contain*; measures and dates take a range;
-- rows must match every column, and within a column any picked value counts. The values offered for a column
-  follow the other columns' filters;
+- *Rows must match* says whether a row has to meet **every filter** or **any filter**; within a column any
+  picked value counts. With *every filter*, the values offered for a column follow the other columns' filters;
+- the **CS Controls** report opens already filtered on what counts as a gap: one filter per control column with
+  its gap values picked, combined with *any filter*, so the rows are the servers with at least one gap. *Gap
+  filters* brings these back after a change; *Clear filters* shows every server;
 - **Rows** shows the result with the columns you choose and downloads it as CSV or Excel; **Count by** counts the
   result by one or two columns.
 
@@ -185,12 +248,23 @@ is (`tools/reboot.py`):
   AI recommendation for the finding that says a host reboot is needed.
 - **MBSS**: a separate partition that has to be created, SELinux that is disabled today, a boot-time setting, a
   Windows setting that takes effect at start-up, or the baseline's remediation text saying so.
-- **CS controls**: no reboot (an agent is installed or a setting changed).
+- **CS controls**: no reboot (an agent is installed or a setting changed), except an obsolete operating system:
+  the upgrade ends in a reboot.
 
 Everything else is "No": at most a service restart. The flag is a filter and a column on the Vulnerabilities and
 MBSS pages, a column of the Application view's server table and of the Excel export, and it drives the schedule:
 *Servers to plan* on the Fix Schedule page plans all servers, only the servers that need a reboot, or only those
 that need none, and every wave lists the servers that reboot in it.
+
+The Vulnerabilities, MBSS and CS Controls pages show two columns, right after the server and its environment:
+
+- **Reboot**: about the row itself. Does this finding, this failed check, or closing this server's CS gaps end in a
+  reboot?
+- **Server reboot**: about the server. Does it reboot for any of its open findings in the sidebar scope, whichever
+  of the three reports they are in? It is the same on every row of a server.
+
+The per-server tables add **Reboot because** (the reasons), and the CS Controls page has a *Server reboot* filter
+and a *Reboot from* column (the reports the need comes from) in its column list.
 
 ### When the report's server list is wrong: an application's own inventory
 
@@ -204,6 +278,30 @@ addresses. It is stored in `reference/application_inventories.csv` (`config.yaml
 inventory** (whatever application the reports give those servers) or **Both**. The Application view, Fix Schedule
 and Email report pages share the choice. The panel also shows which servers both sources list and which only one
 does. An environment given in the inventory wins for those servers.
+
+**Editing the list.** The stored list is a table on the same panel: change a cell, add a server in the empty row
+at the bottom, or tick rows and delete them, then *Save the changes*. Nothing is stored before that. Uploading a
+new sheet still replaces the whole list. A server an admin already confirmed stays confirmed when the list is
+edited or replaced.
+
+**Source of truth.** By default the reports decide which servers an application has, and the inventory is a choice
+on the three pages above. An admin can press *Make it the source of truth* on the panel. From then on every page
+(Overview, Vulnerabilities, MBSS, CS Controls, Explore data, Trends, the schedule, the email and the export) takes
+that application's servers from its list:
+
+- a server of the list counts as the application, whatever application the reports give it (the reports' own label
+  stays in the *Report Application* column);
+- a server the reports file under the application that the list leaves out is shown as
+  *“<application> (not in its inventory)”*. It stays visible with its findings; it no longer counts as the
+  application;
+- an environment given in the list wins for the application's servers;
+- *Servers from* is fixed to the inventory for that application.
+
+*Stop using it as the source of truth* puts the reports back in charge. Switching it on is the admin's statement
+that the list is right, so the rows nobody had confirmed become confirmed by that admin. After that, a user limited
+to some applications can still edit the list, but a server the reports file under another application waits for an
+admin before it moves. The setting is the *Source of truth* column of `reference/application_inventories.csv`, and
+switching it is written to the audit log.
 
 A user whose account is limited to some applications can upload an inventory for them. A server the reports file
 under an application outside that limit is stored as *Waiting for an admin* and counts only after an admin
@@ -367,7 +465,8 @@ workflows/          recommendation flow, fix-schedule flow, Excel export, email 
 guardrails/         what may be sent to the model, checks on what comes back, change-window policy
 evals/              tests, classifier golden set, mock model endpoint
 observability/      one log line per model call (no prompt text) and per remote run (no output)
-ui/                 theme, charts, shared state, the pages
+ui/                 theme, logo and sign-in animation (brand.py), charts, shared state, the pages
+assets/             the company logo file (you add it: see assets/README.md)
 ```
 
 ## Tests

@@ -12,10 +12,10 @@ from workflows import recommend
 
 AGE_BUCKETS = [(-1, 7, "0–7"), (7, 14, "8–14"), (14, 30, "15–30"), (30, 45, "31–45"), (45, 90, "46–90"),
                (90, 180, "91–180"), (180, 365, "181–365"), (365, 10**6, "Over 365")]
-ROW_COLUMNS = ["Applications", "Server Role", "Device Name", "Environment", "Title", "Severity", "Topic", "Reboot",
-               "SLA Status",
+ROW_COLUMNS = ["Applications", "Server Role", "Device Name", "Environment", "Reboot", components.SERVER_REBOOT,
+               "Title", "Severity", "Topic", "SLA Status",
                "Ageing in Days", "SLA Remaining Days", "Operating System", "Qualys Status", "Date First Found",
-               "Related CVEs", "Report Application"]
+               "Related CVEs", "Reboot Reason", "Report Application"]
 
 
 def _page_filters(frame: pd.DataFrame, hostnames: dict[str, str]) -> pd.DataFrame:
@@ -156,11 +156,13 @@ def _detail(frame: pd.DataFrame, title: str) -> None:
         _finding_text(first)
         theme.title("Affected servers", "Tick a server to see what the scanner found on it. "
                                         "Until then the oldest finding is shown.")
-        columns = [c for c in ("Device Name", "Applications", "Server Role", "Environment", "Operating System",
-                               "Reboot", "Port Number", "Ageing in Days", "SLA Remaining Days", "SLA Status")
+        columns = [c for c in ("Device Name", "Applications", "Server Role", "Environment", "Reboot",
+                               components.SERVER_REBOOT, "Operating System", "Port Number", "Ageing in Days",
+                               "SLA Remaining Days", "SLA Status")
                    if c in rows.columns]
         event = st.dataframe(rows[columns], hide_index=True, height=min(330, 38 + 35 * len(rows)),
-                             on_select="rerun", selection_mode="single-row", key=f"v_servers_of::{title}")
+                             on_select="rerun", selection_mode="single-row", key=f"v_servers_of::{title}",
+                             column_config=components.REBOOT_COLUMNS)
         picked = components.selected_row(event)
         _scan_result(rows.iloc[picked] if picked is not None and picked < len(rows) else first)
     components.recommendation_panel(recommend.VULNERABILITY, first.to_dict(), key=title, servers=rows)
@@ -189,6 +191,7 @@ def render() -> None:
     if frame.empty:
         st.info("No findings match these filters.")
         return
+    frame = components.flag_server_reboot(frame, components.servers_to_reboot(data))
     breached = int((frame["SLA Status"] == "Breached").sum())
     os_count = int((frame["Topic"] == classifier.OS).sum())
     theme.kpis([
@@ -256,19 +259,23 @@ def _tab_servers(frame: pd.DataFrame) -> None:
            "High or critical": ("_high", "sum"), "OS issues": ("_os", "sum"),
            "Oldest (days)": ("Ageing in Days", "max")}).reset_index()
     servers = components.with_server_reboot(servers, frame, pd.DataFrame())
-    st.caption("Reboot says whether any of the server's open vulnerabilities ends in a reboot, and why.")
+    servers = components.reboot_columns_after(components.flag_server_reboot(
+        servers, set(frame.loc[frame[components.SERVER_REBOOT] == reboot.YES, "Device Name"])))
+    st.caption("Reboot says whether any of the server's open vulnerabilities ends in a reboot, and why. Server "
+               "reboot also counts its failed MBSS checks and an obsolete operating system.")
     components.capped_table(servers.sort_values("Past SLA", ascending=False), "v_servers",
-                            "vulnerabilities_by_server.csv", height=420,
-                            column_config={"Reboot": st.column_config.TextColumn(help=components.REBOOT_HELP)})
+                            "vulnerabilities_by_server.csv", height=420, column_config=components.REBOOT_COLUMNS)
 
 
 def _tab_rows(frame: pd.DataFrame) -> None:
     columns = [c for c in ROW_COLUMNS if c in frame.columns]
     rows = frame.sort_values("Ageing in Days", ascending=False)
     st.caption("Tick the box at the start of a row to read that finding's description, solution and scan result "
-               "on that server.")
+               "on that server. Reboot is about the finding; Server reboot says whether the server reboots for "
+               "any of its open findings, in any of the three reports.")
     event = components.capped_table(rows[columns], "v_rows", "open_vulnerabilities.csv", height=420,
-                                    on_select="rerun", selection_mode="single-row")
+                                    on_select="rerun", selection_mode="single-row",
+                                    column_config=components.REBOOT_COLUMNS)
     picked = components.selected_row(event)
     if picked is None or picked >= len(rows):
         return

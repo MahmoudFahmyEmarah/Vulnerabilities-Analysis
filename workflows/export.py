@@ -33,7 +33,7 @@ from openpyxl.styles import Alignment, Font, PatternFill
 from openpyxl.utils import get_column_letter
 
 from tools import classifier, environment as env
-from tools.data_loader import CS_CONTROLS
+from tools.data_loader import CS_CONTROLS, CS_OTHER_FIELDS, NOT_REPORTED
 
 SUMMARY, APPLICATIONS, TOP, VULNS, MBSS, CS = (
     "Summary", "Applications", "Top 15 applications", "Open vulnerabilities", "MBSS failed checks", "CS gaps per server")
@@ -60,11 +60,16 @@ VULN_COLUMNS = _PLACE + ["Severity", "SLA Status", "Ageing in Days", "SLA Days",
                          "Qualys ID", "Topic", "Reboot", "Reboot Reason", "OS Family", "Operating System",
                          "Port Number", "Related CVEs",
                          "Zero day", "Date First Found", "Date Last Found", "Last Scan Date Time", "Solution"]
-MBSS_COLUMNS = _PLACE + ["Criticality", "Reboot", "Reboot Reason", "OS Family", "Qualys Control ID",
-                         "Control Description", "Policy ID",
+MBSS_COLUMNS = _PLACE + ["Criticality", "MBSS Score", "Reboot", "Reboot Reason", "OS Family", "Qualys Control ID",
+                         "Control Description", "Policy ID", "Source Check ID", "Tracking Method",
+                         "VM Integration", "VM Authentication",
                          "Days Failing", "Posture Modified Date", "Evaluation Date", "Last Compliance Scan Date Time",
                          "Remediation"]
-CS_COLUMNS = _PLACE + ["Gaps", "Controls with a gap"] + [f"{control} State" for control in CS_CONTROLS]
+# Per control: what the report says, its score, and the state worked out from it. Then the report's other fields.
+CS_COLUMNS = (_PLACE + ["Gaps", "Controls with a gap"]
+              + [column for control, (status, score) in CS_CONTROLS.items()
+                 for column in (status, score, f"{control} State") if column]
+              + CS_OTHER_FIELDS)
 
 _HEADER_FONT = Font(bold=True, color="FFFFFF")
 _HEADER_FILL = PatternFill("solid", fgColor=PURPLE)
@@ -561,6 +566,8 @@ def _write_summary(ws, vulns, mbss, cs, devices, apps: pd.DataFrame, *, scope: s
                              "Not in scope", "Coverage")
         for control in CS_CONTROLS:
             states = cs[f"{control} State"].value_counts()
+            if states.get(NOT_REPORTED, 0) == len(cs):     # this report has no column for the control
+                continue
             implemented, partial, gap = (int(states.get(s, 0)) for s in ("Implemented", "Partial", "Gap"))
             in_scope = implemented + partial + gap
             last = rows.add(control, in_scope, implemented, partial + gap, int(states.get("Exception", 0)),

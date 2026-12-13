@@ -95,6 +95,7 @@ def build_context(application: str, vulns: pd.DataFrame, mbss: pd.DataFrame, cs:
                                        grouped.sort_values("servers", ascending=False).head(6).to_dict("index").items()]
     if not cs.empty:
         touch(cs)
+        reboots |= reboot.cs_reboot_servers(cs)       # an obsolete operating system: the upgrade reboots
         gaps = cs[cs["Gaps"] > 0]
         for ip, count in zip(gaps["Device Name"], gaps["Gaps"]):
             per_server[ip]["bundles"]["cs_control"] = int(count)
@@ -448,7 +449,7 @@ def choose_servers(vulns: pd.DataFrame, mbss: pd.DataFrame, cs: pd.DataFrame,
     reboot (tools/reboot), or only those that need none. A server's every finding stays with it."""
     if which not in ("reboot", "no_reboot"):
         return vulns, mbss, cs
-    needing = reboot.servers_needing_reboot(vulns, mbss)
+    needing = reboot.servers_needing_reboot(vulns, mbss, cs)
 
     def part(frame: pd.DataFrame) -> pd.DataFrame:
         if frame.empty:

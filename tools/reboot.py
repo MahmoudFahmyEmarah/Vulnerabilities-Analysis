@@ -19,7 +19,8 @@ MBSS
 4. the baseline's remediation text saying it in words;
 5. a stored AI recommendation that says a host reboot is needed.
 
-CS controls: onboarding a control installs an agent or changes a setting and needs no reboot.
+CS controls: onboarding a control installs an agent or changes a setting and needs no reboot. The one
+exception is "Supported OS" (the report says "Obsolete OS: Yes"): closing it is an operating system upgrade.
 
 Plain pandas, no Streamlit. ``tools/grouping`` uses the flag for its Restart column, and the fix
 schedule uses it to say which servers restart.
@@ -41,6 +42,8 @@ KIND_REASON = {
     "windows": "Windows update: installed at restart",
     "hypervisor": "Hypervisor patch: the host restarts",
 }
+CS_OS_CONTROL = "Supported OS"                      # tools/data_loader.CS_CONTROLS
+CS_OS_REASON = "Obsolete operating system: the upgrade ends in a reboot"
 CORE_REASON = "Core system package ({name}): a reboot loads it everywhere"
 TEXT_REASON = "The report says a restart is needed"
 AI_REASON = "The stored AI recommendation says a host reboot is needed"
@@ -205,10 +208,22 @@ def _short(reason: str) -> str:
     return reason.split(":")[0].split(" (")[0]
 
 
-def server_flags(vulns: pd.DataFrame, mbss: pd.DataFrame, most: int = 3) -> pd.DataFrame:
+def cs_reboot_servers(cs: pd.DataFrame | None) -> set[str]:
+    """Servers the CS report lists with an obsolete operating system (the only CS gap that ends in a reboot)."""
+    column = f"{CS_OS_CONTROL} State"
+    if cs is None or cs.empty or column not in cs:
+        return set()
+    return set(cs.loc[cs[column].isin(["Gap", "Partial"]), "Device Name"])
+
+
+def server_flags(vulns: pd.DataFrame, mbss: pd.DataFrame, most: int = 3,
+                 cs: pd.DataFrame | None = None) -> pd.DataFrame:
     """One row per server that needs a reboot: Device Name, Reboot because (the different reasons, shortened),
     and from which check the need comes. A server that is not listed needs none."""
     parts = []
+    obsolete = sorted(cs_reboot_servers(cs))
+    if obsolete:
+        parts.append(pd.DataFrame({"Device Name": obsolete, "why": _short(CS_OS_REASON), "check": "CS controls"}))
     for label, frame, kind in (("Vulnerabilities", vulns, "vulnerabilities"), ("MBSS", mbss, "mbss")):
         if frame is None or frame.empty:
             continue
@@ -228,5 +243,13 @@ def server_flags(vulns: pd.DataFrame, mbss: pd.DataFrame, most: int = 3) -> pd.D
     return pd.DataFrame({"Reboot because": because, "Reboot from": checks}).reset_index()
 
 
-def servers_needing_reboot(vulns: pd.DataFrame, mbss: pd.DataFrame) -> set[str]:
-    return set(server_flags(vulns, mbss)["Device Name"])
+def servers_needing_reboot(vulns: pd.DataFrame, mbss: pd.DataFrame, cs: pd.DataFrame | None = None) -> set[str]:
+    """Servers where at least one open finding ends in a reboot: a vulnerability, a failed MBSS check or an
+    obsolete operating system. The same servers ``server_flags`` lists, without the reasons."""
+    servers = cs_reboot_servers(cs)
+    for frame, kind in ((vulns, "vulnerabilities"), (mbss, "mbss")):
+        if frame is None or frame.empty:
+            continue
+        flagged = with_flags(frame, kind)
+        servers |= set(flagged.loc[flagged[REBOOT] == YES, "Device Name"].dropna())
+    return servers

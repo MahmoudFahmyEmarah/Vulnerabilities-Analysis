@@ -199,7 +199,8 @@ def _mbss_section(mbss: pd.DataFrame, devices: pd.DataFrame) -> None:
 def _cs_section(cs: pd.DataFrame) -> None:
     """Cybersecurity control coverage: how many servers are covered, and where the gaps are."""
     theme.section("CS Controls · security control coverage",
-                  "Antivirus, EDR, SIEM, vulnerability scanning, the Qualys agent and PAM on the servers in scope. "
+                  "Supported operating system, vulnerability scanning, EDR, antivirus, SIEM, Attivo and the Qualys "
+                  "agent on the servers in scope (the controls the loaded report lists). "
                   "Details are on the CS Controls page.")
     if cs.empty:
         st.info("No CS Controls data in this scope.")
@@ -231,7 +232,7 @@ def _cs_section(cs: pd.DataFrame) -> None:
             theme.title("Status of each control", "Share of servers")
             long = dl.cs_long(cs)
             counts = long.groupby(["Control", "State"]).size().reset_index(name="Servers")
-            charts.show(charts.stacked_bars(counts, "Control", "Servers", "State", list(dl.CS_CONTROLS),
+            charts.show(charts.stacked_bars(counts, "Control", "Servers", "State", dl.cs_controls_in(cs),
                                             charts.CS_ORDER, charts.CS_COLORS, "Share of servers", normalize=True))
         with st.container(border=True):
             theme.title("Controls missing per server", "Servers by how many controls have a gap or are partial")

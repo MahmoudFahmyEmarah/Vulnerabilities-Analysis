@@ -44,7 +44,7 @@ def frames() -> dict[str, pd.DataFrame]:
         "Section Manager": ["Staff name"] * 4,
     }).merge(place, on="Device Name")
     states = {"srv-a1": {}, "srv-a2": {"Antivirus": "Gap", "EDR": "Partial"}, "srv-b1": {"SIEM": "Gap"},
-              "srv-c1": {"PAM": "Exception"}}
+              "srv-c1": {"Qualys agent": "Exception"}}
     cs = devices[["Device Name", "Applications"]].copy()
     for control in CS_CONTROLS:
         cs[f"{control} State"] = [states[name].get(control, "Implemented") for name in cs["Device Name"]]
@@ -105,7 +105,7 @@ def test_detail_rows_are_complete_safe_and_without_staff_names(frames, workbook)
     first_found = dict(zip(vulns["Title"], vulns["Date First Found"]))
     assert first_found["=1+1"] == datetime(2026, 1, 5, 10, 30)
     assert pd.isna(first_found["A & B <c>"])   # blank date stays blank
-    assert sheets[export.CS]["Controls with a gap"].tolist() == ["Antivirus, EDR", "SIEM"]
+    assert sheets[export.CS]["Controls with a gap"].tolist() == ["EDR, Antivirus", "SIEM"]
 
 
 def test_email_carries_the_numbers_and_the_workbook_but_no_staff_or_server_names(frames):

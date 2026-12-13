@@ -2,7 +2,8 @@
 
 * Vulnerability report  -> one row per open finding per server
 * MBSS report           -> one row per failed baseline control per server
-* CS Controls report    -> one row per server with the state of each security control
+* CS Controls report    -> one row per server with the state of each security control. What counts
+                           as a gap is the list in CS_GAP_VALUES and nothing else.
 
 Excel parsing is slow, so every file is parsed once and stored as Parquet under
 .cache/, keyed by path, size and modification time. A changed file is re-parsed.
@@ -37,7 +38,7 @@ import settings
 
 log = logging.getLogger(__name__)
 
-LOADER_VERSION = "5"  # bump when normalisation changes, to invalidate cached Parquet
+LOADER_VERSION = "6"  # bump when normalisation changes, to invalidate cached Parquet
 
 VULN = "vulnerabilities"
 MBSS = "mbss"
@@ -59,26 +60,48 @@ REQUIRED = {
            "SLA Breached?", "Operating System", "Description", "Solution", "Results"],
     MBSS: ["Applications", "Device Name", "Overall Status", "Criticality", "Control Description",
            "Qualys Control ID", "Remediation"],
-    CS: ["Applications", "Device Name", "Antivirus", "EDR Server", "SIEM", "VM Integration",
-         "Qualys Agent", "PAM-NIAM-ISE"],
+    CS: ["Applications", "Device Name", "Antivirus", "EDR Server", "SIEM", "VM Integration", "Qualys Agent"],
 }
 
 SEVERITY_ORDER = ["Critical", "High", "Medium", "Low", "Minimal"]
 
-# CS control name -> (status column, score column or None)
+# The controls that can count as a gap: name in this app -> (status column, score column or None).
+# "Obsolete OS" and "Attivo" are not in every CS report; a control whose column is missing is left out
+# of every count and chart (its state is NOT_REPORTED).
 CS_CONTROLS = {
-    "Antivirus": ("Antivirus", "AV Score"),
-    "EDR": ("EDR Server", "EDR Score"),
-    "SIEM": ("SIEM", "SIEM Score"),
+    "Supported OS": ("Obsolete OS", None),
     "Vulnerability scan": ("VM Integration", "VM Score"),
+    "EDR": ("EDR Server", "EDR Score"),
+    "Antivirus": ("Antivirus", "AV Score"),
+    "SIEM": ("SIEM", "SIEM Score"),
+    "Attivo": ("Attivo", "Attivo Score"),
     "Qualys agent": ("Qualys Agent", None),
-    "PAM": ("PAM-NIAM-ISE", "PAM Score"),
 }
-CS_STATES = ["Implemented", "Partial", "Gap", "Exception", "Not in scope"]
+# What makes a gap: the report's own wording per control ("" is a blank cell). Nothing else is a gap.
+# Compared without regard to case or extra spaces; "Not Rechable" is how the report spells it.
+CS_GAP_VALUES = {
+    "Supported OS": ("Yes",),
+    "Vulnerability scan": ("Not Reachable", "Not Rechable", "Scanned without Authentication"),
+    "EDR": ("Not Implemented",),
+    "Antivirus": ("Not Implemented",),
+    "SIEM": ("Not Implemented",),
+    "Attivo": ("Not Implemented",),
+    "Qualys agent": ("Not Implemented", ""),
+}
+_CS_GAP = {control: {value.lower() for value in values} for control, values in CS_GAP_VALUES.items()}
+# Report fields that are shown but never counted as a gap.
+CS_OTHER_FIELDS = ["EDR Source", "PAM-NIAM-ISE", "PAM Score"]
+NOT_REPORTED = "Not in report"       # the state of a control whose column this report does not have
+CS_STATES = ["Implemented", "Partial", "Gap", "Exception", "Not supported", "Not in scope", "Unknown"]
+CS_GAP_STATES = ["Gap", "Partial"]
 _CS_IMPLEMENTED = {"implemented", "scanned with authentication"}
-# A blank status is not "not in scope": nothing says the control applies or not, so it counts as a gap
-# (the report's wording stays visible as "(blank)" in the Status column).
-_CS_NOT_IN_SCOPE = {"not applicable", "out of scope", "scanned - authentication not applicable"}
+_CS_IMPLEMENTED_FOR = {"Supported OS": {"no"}}      # "Obsolete OS: No" is the good answer
+_CS_NOT_IN_SCOPE = {"not applicable", "out of scope", "scanned - authentication not applicable", "n/a"}
+# Other spellings of the optional columns -> the name used here (compared in lower case).
+_CS_HEADERS = {
+    "obsolete os": "Obsolete OS", "obsolete operating system": "Obsolete OS", "os obsolete": "Obsolete OS",
+    "attivo": "Attivo", "attivo agent": "Attivo", "attivo score": "Attivo Score",
+}
 
 
 class SchemaError(ValueError):
@@ -591,12 +614,30 @@ def load_mbss(path: Path) -> pd.DataFrame:
 
 
 # ----------------------------------------------------------------- CS controls ----
-def _cs_state(status: pd.Series, score: pd.Series | None) -> pd.Series:
-    text = status.astype("string").fillna("").str.strip().str.lower()
-    state = pd.Series("Gap", index=status.index, dtype="string")
-    state[text.isin(_CS_IMPLEMENTED)] = "Implemented"
+def _cs_wording(values: pd.Series) -> pd.Series:
+    """Status wording as it is compared: lower case, single spaces, a blank cell as ""."""
+    return values.astype("string").fillna("").str.strip().str.lower().str.replace(r"\s+", " ", regex=True)
+
+
+def cs_is_gap(control: str, wording: object) -> bool:
+    """Whether one status value of ``control`` counts as a gap ("(blank)" and None stand for a blank cell)."""
+    text = "" if wording is None or pd.isna(wording) else " ".join(str(wording).split()).lower()
+    return ("" if text == "(blank)" else text) in _CS_GAP.get(control, ())
+
+
+def _cs_state(control: str, status: pd.Series, score: pd.Series | None) -> pd.Series:
+    """The state of one control per server. Only the values in CS_GAP_VALUES make a gap.
+
+    A wording that is neither a gap nor one of the known good / exception / not-in-scope answers is
+    "Unknown": it is shown, and counted neither as a gap nor as covered.
+    """
+    text = _cs_wording(status)
+    state = pd.Series("Unknown", index=status.index, dtype="string")
+    state[text.isin(_CS_IMPLEMENTED | _CS_IMPLEMENTED_FOR.get(control, set()))] = "Implemented"
     state[text.isin(_CS_NOT_IN_SCOPE)] = "Not in scope"
+    state[text.str.startswith("not supported")] = "Not supported"
     state[text.str.contains("exception")] = "Exception"
+    state[text.isin(_CS_GAP.get(control, ()))] = "Gap"
     if score is not None:
         # The status wording decides. The score is only used to spot partial coverage (0 < score < 1),
         # so a row that says "Not Implemented" is never shown as covered.
@@ -605,12 +646,36 @@ def _cs_state(status: pd.Series, score: pd.Series | None) -> pd.Series:
     return state
 
 
+def cs_gap_rule(control: str) -> str:
+    """The gap rule of one control in words: 'Not Implemented or (blank)'."""
+    shown = list(dict.fromkeys("(blank)" if value == "" else value for value in CS_GAP_VALUES.get(control, ())
+                               if value != "Not Rechable"))
+    return " or ".join(shown)
+
+
+def cs_controls_in(frame: pd.DataFrame) -> list[str]:
+    """The controls this CS report has a column for, in CS_CONTROLS order."""
+    return [control for control, (status_column, _) in CS_CONTROLS.items()
+            if status_column in frame.columns and f"{control} State" in frame.columns]
+
+
 def _prepare_cs(frame: pd.DataFrame) -> pd.DataFrame:
+    known = {str(column).strip().lower(): str(column) for column in frame.columns}
+    for spelling, name in _CS_HEADERS.items():
+        if name not in frame.columns and spelling in known:
+            frame = frame.rename(columns={known[spelling]: name})
     for control, (status_column, score_column) in CS_CONTROLS.items():
+        if status_column not in frame.columns:
+            frame[f"{control} State"] = pd.Series(NOT_REPORTED, index=frame.index, dtype="string")
+            continue
         score = frame[score_column] if score_column and score_column in frame.columns else None
-        frame[f"{control} State"] = _cs_state(frame[status_column], score)
-    state_columns = [f"{control} State" for control in CS_CONTROLS]
-    frame["Gaps"] = frame[state_columns].isin(["Gap", "Partial"]).sum(axis=1)
+        frame[f"{control} State"] = _cs_state(control, frame[status_column], score)
+    gaps = frame[[f"{control} State" for control in CS_CONTROLS]].isin(CS_GAP_STATES)
+    frame["Gaps"] = gaps.sum(axis=1)
+    names = list(CS_CONTROLS)
+    frame["Controls with a gap"] = pd.Series(
+        [", ".join(name for name, gap in zip(names, row) if gap) for row in gaps.to_numpy()],
+        index=frame.index, dtype="string")
     if "Host Name" in frame.columns:
         frame["Host Name"] = frame["Host Name"].astype("string").replace({"N/A": pd.NA})
     return frame
@@ -621,15 +686,23 @@ def load_cs_controls(path: Path) -> pd.DataFrame:
 
 
 def cs_long(frame: pd.DataFrame) -> pd.DataFrame:
-    """One row per server per control: Control, Status (report wording), State (normalised)."""
+    """One row per server per control: Control, Status (report wording), Score, State (normalised).
+
+    Controls the report has no column for are left out.
+    """
     keep = [c for c in ("Device Name", "Host Name", "Applications", "Platform", "Environment") if c in frame.columns]
     parts = []
-    for control, (status_column, _) in CS_CONTROLS.items():
+    for control in cs_controls_in(frame):
+        status_column, score_column = CS_CONTROLS[control]
         part = frame[keep].copy()
         part["Control"] = control
         part["Status"] = frame[status_column].astype("string").fillna("(blank)")
+        part["Score"] = (pd.to_numeric(frame[score_column], errors="coerce")
+                         if score_column and score_column in frame.columns else float("nan"))
         part["State"] = frame[f"{control} State"]
         parts.append(part)
+    if not parts:
+        return pd.DataFrame(columns=keep + ["Control", "Status", "Score", "State"])
     return pd.concat(parts, ignore_index=True)
 
 

@@ -12,6 +12,9 @@ The choice is kept per application for the session, so the three pages agree. Ro
 inventory are relabelled to the application (the reports' own label stays in "Report Application"),
 and an environment the inventory gives wins over the resolved one.
 
+When an admin has made the inventory the application's source of truth there is no choice: its servers
+come from the inventory here, and every other page files servers by it too (ui/state, tools/app_inventory).
+
 Access: the inventory can name servers the reports file under an application the signed-in user may not
 see. Only rows that ``app_inventory.honoured`` lets through are read from the unlimited data.
 """
@@ -29,7 +32,7 @@ from ui import account, state
 REPORT, INVENTORY, BOTH = "report", "inventory", "both"
 LABELS = {REPORT: "Report", INVENTORY: "Application inventory", BOTH: "Both"}
 LISTED_IN = "Listed in"
-SRC_APP_INVENTORY = "Application inventory"
+SRC_APP_INVENTORY = app_inventory.SOURCE
 _CHOICES = "_app_sources"
 
 
@@ -45,6 +48,7 @@ class Scope:
     waiting: pd.DataFrame                     # rows waiting for an admin
     comparison: dict[str, list[str]] = field(default_factory=dict)   # both / inventory_only / report_only
     hostnames: dict[str, str] = field(default_factory=dict)          # host names the inventory adds
+    truth: bool = False                       # the inventory is the application's source of truth
 
     @property
     def has_inventory(self) -> bool:
@@ -64,7 +68,10 @@ def _part(frame: pd.DataFrame, application: str) -> pd.DataFrame:
 
 
 def report_applications(data: state.Data) -> dict[str, str]:
-    """Address -> the application the loaded reports give it (after the AI inventory's names)."""
+    """Address -> the application the loaded reports give it (after the AI inventory's names, before an
+    application's own source-of-truth inventory refiles it)."""
+    if getattr(data, "report_labels", None):
+        return dict(data.report_labels)
     devices = data.devices
     return dict(zip(devices["Device Name"], devices["Applications"])) if not devices.empty else {}
 
@@ -77,7 +84,14 @@ def applications_with_inventory(stored: pd.DataFrame | None = None) -> list[str]
     return names if access is None else [name for name in names if name in access["applications"]]
 
 
+def is_truth(application: str) -> bool:
+    """Whether an admin made the application's own inventory its source of truth."""
+    return app_inventory.is_truth(application)
+
+
 def remembered(application: str) -> str:
+    if is_truth(application):
+        return INVENTORY
     return st.session_state.get(_CHOICES, {}).get(application, REPORT)
 
 
@@ -89,6 +103,12 @@ def picker(where: Any, application: str, available: bool, key: str) -> str:
     """The "Servers from" choice for one application. Without a stored inventory it is the report."""
     if not available:
         return REPORT
+    if is_truth(application):
+        where.caption("Servers from",
+                      help="An admin made this application's own server list its source of truth, so every "
+                           "page takes its servers from that list. It is changed on the Application view page.")
+        where.markdown("**Application inventory** · source of truth")
+        return INVENTORY
     widget = f"{key}::{application}"
     if st.session_state.get(widget) not in LABELS:      # first time on this page: what another page chose
         st.session_state[widget] = remembered(application)
@@ -155,12 +175,17 @@ def scope(data: state.Data, application: str, source: str | None = None,
         return Scope(application, REPORT, *report, listed=listed, waiting=waiting)
 
     full = state.everything()
-    labelled = set(report[3]["Device Name"]) if not report[3].empty else set()
+    truth = is_truth(application)
+    if truth:    # the pages already file servers by the list: compare with what the reports themselves say
+        labelled = {address for address, label in report_applications(full).items() if label == application}
+    else:
+        labelled = set(report[3]["Device Name"]) if not report[3].empty else set()
     comparison = app_inventory.compare(listed["IP"], labelled)
     names = {address: name for address, name in zip(listed["IP"], listed["Host name"]) if str(name).strip()}
-    source = source or remembered(application)
+    source = INVENTORY if truth else (source or remembered(application))
     if listed.empty or source not in (INVENTORY, BOTH):
-        return Scope(application, REPORT, *report, listed=listed, waiting=waiting, comparison=comparison, hostnames=names)
+        return Scope(application, REPORT, *report, listed=listed, waiting=waiting, comparison=comparison,
+                     hostnames=names, truth=truth)
 
     addresses = set(listed["IP"])
     environments = {address: name for address, name in zip(listed["IP"], listed["Environment"]) if name}
@@ -183,4 +208,4 @@ def scope(data: state.Data, application: str, source: str | None = None,
         "Env Source": [SRC_APP_INVENTORY if address in environments else env.SRC_ASSUMED for address in missing]}))
     devices_out = pd.concat([known, extra], ignore_index=True) if len(extra) else known
     return Scope(application, source, *frames, devices_out, listed=listed, waiting=waiting, comparison=comparison,
-                 hostnames=names)
+                 hostnames=names, truth=truth)

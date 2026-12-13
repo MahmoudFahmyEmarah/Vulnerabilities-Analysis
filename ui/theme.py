@@ -78,6 +78,11 @@ _CSS = f"""
 .sp-text .body {{ white-space: pre-wrap; font-size: 13.5px; line-height: 1.55; color: var(--ink);
   overflow-wrap: anywhere; margin-top: 6px; }}
 
+.sp-logo {{ display: inline-block; width: auto; max-width: 100%; object-fit: contain; }}
+.sp-wordmark {{ font-family: system-ui, -apple-system, "Segoe UI", sans-serif; font-weight: 800; color: var(--p700);
+  letter-spacing: -.02em; line-height: 1; }}
+.sp-side-logo {{ margin: -6px 0 2px; }}
+
 div[data-testid="stVerticalBlockBorderWrapper"] {{ background: var(--card); border-radius: 14px; }}
 section[data-testid="stSidebar"] {{ border-right: 1px solid var(--line); }}
 div[data-testid="stDataFrame"] {{ border-radius: 10px; }}
